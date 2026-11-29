@@ -1,0 +1,20 @@
+[project]
+name = "coder-frog"
+version = "0.1.0"
+description = "Language agnostic orchestration engine for deterministic coding platform"
+authors = [
+    {name = "Edz",email = "edizonlayug@gmail.com"}
+]
+license = "MIT"
+requires-python = ">=3.12"
+dependencies = [
+    "typer (>=0.29.3,<0.30.0)",
+    "pydantic (>=2.14.4,<3.0.0)",
+    "transitions (>=0.9.3,<0.10.0)",
+    "pyee (>=16.1.0,<17.0.0)"
+]
+
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
