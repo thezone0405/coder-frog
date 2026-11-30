@@ -1,0 +1,3 @@
+# Normalize line endings in the repository; shell scripts must stay LF for WSL.
+* text=auto
+*.sh text eol=lf

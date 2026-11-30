@@ -1,0 +1,48 @@
+{
+  "permissions": {
+    "deny": [
+      "Edit(**/*.feature)",
+      "Edit(specs/**)",
+      "Edit(**/CLAUDE.md)",
+      "Edit(README.md)",
+      "Edit(LICENSE)",
+      "Edit(pyproject.toml)",
+      "Edit(poetry.lock)",
+      "Edit(.importlinter)",
+      "Edit(setup.cfg)",
+      "Edit(tox.ini)",
+      "Edit(pytest.ini)",
+      "Edit(mypy.ini)",
+      "Edit(.mypy.ini)",
+      "Edit(ruff.toml)",
+      "Edit(.ruff.toml)",
+      "Edit(.coveragerc)",
+      "Edit(.gitignore)",
+      "Edit(.gitattributes)",
+      "Edit(scripts/**)",
+      "Edit(.claude/**)",
+      "Edit(.github/**)",
+      "Edit(.git/**)",
+      "Edit(.venv/**)",
+      "Edit(**/.frog/**)",
+      "Edit(.frog-dev/**)",
+      "Edit(tests/fixtures/**)",
+      "Edit(**/sitecustomize.py)",
+      "Edit(**/usercustomize.py)",
+      "Edit(**/*.pth)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$FROG_DEV_PYTHON\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/guard_paths.py\" || exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

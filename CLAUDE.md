@@ -324,8 +324,12 @@ coder-frog/
 │   ├── contract/                   # one suite per port, run against every adapter
 │   ├── replay/                     # determinism / replay invariant
 │   ├── e2e/                        # full `frog` runs against fixture projects
+│   ├── acceptance/                 # pytest-bdd step definitions for specs/features/ (§8)
 │   ├── fakes/                      # scripted agents, canned command results (tests only)
 │   └── fixtures/python_sample/     # FROG.yaml, features/, CLAUDE.md, src/, tests/
+├── specs/features/                 # coder-frog's OWN Gherkin specs (human-owned, §8)
+├── scripts/                        # internal development harness, never shipped (§8)
+├── .claude/                        # hooks + agent-only settings for the internal harness (§8)
 ├── docs/
 │   ├── architecture.md
 │   └── adr/                        # one short record per architectural decision
@@ -412,7 +416,7 @@ Add `adapters/driven/language_support/<lang>/` and any missing report parsers, p
   | `gherkin-official` | `adapters/driven/feature_source/gherkin/` |
 
   Still to be chosen: the LLM / agent runtime for `AgentRunner`. That depends on whether coder-frog implements the agent's tools itself or uses an existing agent runtime (§2.1 standalone constraint).
-- Dev dependencies (Poetry `dev` group): `pytest`, `ruff`, `mypy`, `import-linter`, `types-pyyaml`. They're installed but not configured yet. Once `src/coder_frog/` exists, import-linter contracts **MUST** enforce §3.1 and §4.1 (core must not import adapters, asyncio or third-party libraries other than pydantic).
+- Dev dependencies (Poetry `dev` group): `pytest`, `ruff`, `mypy`, `import-linter`, `types-pyyaml`. They're installed but not configured yet. The internal harness (§8) adds `pytest-bdd`, `pytest-cov`, `radon` and `mutmut`; `mutmut` only runs on Linux (WSL2 on Windows, §8). Once `src/coder_frog/` exists, import-linter contracts **MUST** enforce §3.1 and §4.1 (core must not import adapters, asyncio or third-party libraries other than pydantic).
 
 ## 7. Working conventions for Claude
 
@@ -424,4 +428,53 @@ Add `adapters/driven/language_support/<lang>/` and any missing report parsers, p
 - Never weaken or bypass the read-only check on `.feature`, project-rules and `.frog/` files (§2.3, §2.6, §4.4). Any code path that lets an agent step continue after one of them changes is a bug.
 - Never build an agent input without the target project's rules placed first (§2.6).
 - Never add a code path that does something the user can't see (§3.6). Every new event needs console and `run_log` rendering.
-- Don't commit or push unless asked.
+- Don't commit or push unless asked. The only exception is the internal harness (§8), which commits each stage it passes and never pushes.
+
+---
+
+## 8. Internal development harness
+
+Until coder-frog can run its own pipeline, a dev-only harness drives Coder → Cleaner → Hardener → QA on **this** repository. It follows the same principles as the product (§1–§3): every agent starts with a fresh context and gets facts only, no agent's output reaches another agent, gates are decided by tool results, and every loop is bounded (default limits from §2.2). It's scaffolding. Once `frog` works, it's replaced by `frog` running on this repo.
+
+This section is about the internal harness only. It doesn't change the product: `frog` itself still writes nothing outside `.frog/` in a target project (§4.4).
+
+### 8.1 Layout
+
+- **`scripts/`** holds the harness: `harness.py` (pipeline), `workspace.py` (snapshot, diff, restore, commit), `gates.py` (gate commands) and `crap.py`. It uses only the standard library and is never shipped. It isn't part of the hexagonal layers (§4), and `src/coder_frog/` **MUST NOT** import from it.
+- **`specs/features/*.feature`** are coder-frog's own specifications, owned by humans. They're separate from `tests/fixtures/python_sample/features/`, which is test data.
+- **`tests/acceptance/`** holds the `pytest-bdd` step definitions that bind `specs/features/`.
+- **`.frog-dev/runs/<n>/`** holds the harness logs: `events.jsonl`, `run.log` and agent transcripts. `<n>` is a sequence number. The directory is gitignored.
+
+### 8.2 Agents and write scopes
+
+Each role may create, modify or delete only the paths in its scope. Everything else is denied.
+
+| Role | Write scope | Gate (`scripts/gates.py <stage>`) |
+|---|---|---|
+| Coder | `src/coder_frog/**`, `tests/unit/**`, `tests/contract/**`, `tests/replay/**`, `tests/fakes/**` | ruff, mypy, import-linter, unit tests |
+| Cleaner | `src/coder_frog/**`, `tests/unit/**` | lint + CRAP ≤ `crap_max`, unit tests |
+| Hardener | `tests/unit/**`, `tests/contract/**`, `tests/replay/**`, `tests/fakes/**` | mutmut survivors ≤ max, unit tests |
+| QA | `tests/acceptance/**`, `tests/e2e/**` | pytest-bdd on all of `specs/features/`, unit tests |
+
+**Protected for every agent:** `**/*.feature`, `CLAUDE.md`, `README.md`, `pyproject.toml`, `poetry.lock`, `.claude/**`, `scripts/**`, `.github/**`, import-linter and tool configuration, `tests/fixtures/**`, `.frog/**` and `.frog-dev/**`.
+
+### 8.3 Enforcement
+
+Every layer below is required. Prompts only describe the rules and never enforce them.
+
+1. **Tool and permission rules.** Each agent runs with `claude -p --permission-mode dontAsk --setting-sources project --settings .claude/harness.settings.json`. It gets a fixed tool list, `Edit(<glob>)` allow rules for its write scope only, and `Bash` rules only for its own `scripts/gates.py` command and the test commands the harness lists. `permissions.deny` rules cover the protected list, and deny always wins.
+2. **Guard hook.** `.claude/hooks/guard_paths.py` runs before every file-editing tool. It normalizes the path (absolute, then relative to the repo, forward slashes, case-folded on Windows) and checks it against the role's scope and the protected list. It **fails closed**: if it can't decide, it blocks. That includes a missing or unknown `FROG_DEV_ROLE` and a missing `FROG_DEV_PYTHON`, both set by the harness. It's configured only in `.claude/harness.settings.json`, never in `settings.json`, so interactive sessions don't load it. Bash commands must exactly match one of the role's commands (`scripts/policy.py`); extra arguments are limited to test paths, node ids and a few safe flags, and shell syntax (`;`, `&&`, redirects, `$(…)`) is rejected.
+3. **Post-run diff.** After each agent run and before any gate, the harness compares the working tree against its snapshot. Git-ignored protected paths are hashed directly, because `git status` never lists them. Out-of-scope changes are reverted, and the attempt fails and counts as an iteration.
+4. **Gates are read-only.** Agents may run their own stage's gate to check their work, but `scripts/` and all configuration are protected, so they can't change what the gate checks. Gates read the reports, not only exit codes. Each report is deleted before its command runs, and a missing report fails the gate. The unit gate needs at least one collected test, with no failures or errors.
+
+### 8.4 Commits
+
+- **One commit per stage that passes**, in pipeline order. It contains exactly the files that stage changed according to the post-run diff, never the agent's own claim. Other staged or unstaged changes are left alone.
+- Commit messages: `feat(coder): …`, `refactor(cleaner): …`, `test(hardener): …`, `test(qa): …`, plus `(rework n)` on rework cycles. Each ends with the attribution trailer.
+- A skipped stage, or a stage that changed no files, makes no commit. A failed stage or a reached limit commits nothing and leaves its changes uncommitted for human review.
+- Before the first stage, any uncommitted changes to `specs/features/` are committed alone as `docs(spec): …`, so every run starts from a recorded spec.
+- The harness **never pushes**. `--no-commit` turns commits off for a run.
+
+### 8.5 Mutation testing on Windows
+
+`mutmut` depends on `os.fork`, so it can't run natively on Windows. The Hardener's pre-run and gate run it in **WSL2 (Ubuntu)**, against the same checkout, using a separate Linux virtualenv provisioned from `poetry.lock`. `scripts/gates.py` calls `wsl.exe` itself with a pinned distro, `cwd` and environment. Agents never get direct access to `wsl.exe`. On Linux and in CI, `mutmut` runs natively.
