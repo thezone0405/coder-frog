@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import pytest
+
 from policy import REPO_ROOT, VENV_PYTHON
 
 HOOK = REPO_ROOT / ".claude" / "hooks" / "guard_paths.py"

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+
 import workspace
 
 
@@ -111,7 +112,8 @@ def test_commit_paths_commits_only_the_given_paths(repo: Path) -> None:
 
     result = workspace.commit_paths(repo, ["src/a.py", "src/b.py"], "feat(coder): x")
 
-    assert result.committed and result.sha
+    assert result.committed
+    assert result.sha
     assert "src/b.py" not in head_files(repo)
     assert "human.txt" not in head_files(repo)
     assert workspace.dirty_paths(repo) == ["human.txt"]
@@ -120,7 +122,8 @@ def test_commit_paths_commits_only_the_given_paths(repo: Path) -> None:
 
 
 def test_commit_nothing(repo: Path) -> None:
-    assert workspace.commit_paths(repo, [], "x") == workspace.CommitResult(False, None, "nothing to commit")
+    expected = workspace.CommitResult(False, None, "nothing to commit")
+    assert workspace.commit_paths(repo, [], "x") == expected
 
 
 def test_purge_tool_caches_keeps_other_ignored_files(repo: Path) -> None:

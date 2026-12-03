@@ -416,7 +416,7 @@ Add `adapters/driven/language_support/<lang>/` and any missing report parsers, p
   | `gherkin-official` | `adapters/driven/feature_source/gherkin/` |
 
   Still to be chosen: the LLM / agent runtime for `AgentRunner`. That depends on whether coder-frog implements the agent's tools itself or uses an existing agent runtime (§2.1 standalone constraint).
-- Dev dependencies (Poetry `dev` group): `pytest`, `ruff`, `mypy`, `import-linter`, `types-pyyaml`. They're installed but not configured yet. The internal harness (§8) adds `pytest-bdd`, `pytest-cov`, `radon` and `mutmut`; `mutmut` only runs on Linux (WSL2 on Windows, §8). Once `src/coder_frog/` exists, import-linter contracts **MUST** enforce §3.1 and §4.1 (core must not import adapters, asyncio or third-party libraries other than pydantic).
+- Dev dependencies (Poetry `dev` group): `pytest`, `ruff`, `mypy`, `import-linter`, `types-pyyaml`. The internal harness (§8) adds `pytest-bdd`, `pytest-cov`, `radon` and `mutmut`; `mutmut` runs in WSL2 on Windows (§8.5). All of them are configured in `pyproject.toml`. Its import-linter contracts **MUST** keep enforcing §3.1, §3.4, §4.1 and §4.5: the core must not import adapters, asyncio, threads, sources of nondeterminism or third-party libraries other than pydantic, and adapters must not import each other. Don't weaken a contract to make code pass.
 
 ## 7. Working conventions for Claude
 

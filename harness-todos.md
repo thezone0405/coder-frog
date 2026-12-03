@@ -23,13 +23,15 @@ Progress tracker for the dev-only harness described in `CLAUDE.md` §8. Tick ite
 
 ## A. Tool configuration (human-owned, protected)
 
-- [ ] import-linter contracts (§3.1, §4.1): core must not import adapters, `asyncio`, threading or third-party libraries other than pydantic
-- [ ] ruff config in `pyproject.toml` (results must not depend on a user-level config)
-- [ ] mypy config (strict for `src/coder_frog/`)
-- [ ] coverage config (source = `src/coder_frog`, branch coverage)
-- [ ] mutmut config (`paths_to_mutate`, tests dir, pytest args)
-- [ ] Minimal `src/coder_frog/` skeleton: layer folders from §4.3, `__init__.py`, `__main__.py`
-- [ ] `tests/` skeleton: `tests/unit/`, `tests/acceptance/` (pytest-bdd binding to `specs/features/`)
+- [x] import-linter contracts: layers (§4.1), synchronous core (§3.1), nondeterminism through ports (§3.4), no third-party in the core except pydantic (§4.1), adapters independent (§4.5). Each one checked against a planted violation.
+- [x] ruff config in `pyproject.toml` (project config replaces any user-level config)
+- [x] mypy config (strict, pydantic plugin, `src/coder_frog/`)
+- [x] coverage config (source `coder_frog`, branch coverage, relative paths so Windows and WSL reports match)
+- [x] mutmut config (`source_paths`, unit/contract/replay test selection); options read from the installed mutmut 3.9.0
+- [x] pytest config: `pythonpath = ["src"]` (so mutmut tests its mutated copy), importlib import mode, strict markers and config, `xfail_strict`
+- [ ] Not yet enforced: each library confined to its own adapter (e.g. `typer` only in `adapters/driving/cli/`). The core rules above cover §6's requirement.
+
+Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. The harness agents create them from `specs/features/`; the harness never pre-builds them.
 
 ## B. Gates: `scripts/gates.py`, `scripts/crap.py`
 
@@ -42,6 +44,7 @@ Progress tracker for the dev-only harness described in `CLAUDE.md` §8. Tick ite
 - [ ] `bdd`: pytest-bdd on all of `specs/features/`, per-scenario results
 - [ ] Stage gates `coder`, `cleaner`, `hardener`, `qa`, each with the unit check included
 - [ ] Every check deletes its report before running; a missing report fails the gate
+- [ ] Handle a project with no product code yet (the first Coder run): `src/coder_frog/` and `tests/` don't exist. The pre-run reports that as a fact ("no package, 0 tests") instead of crashing. The gate still fails until the Coder has created them. Covers pytest (exit 5, no tests; `testpaths` missing), mypy (`files` missing), import-linter (root package missing) and mutmut (`source_paths` and test folders missing).
 - [ ] Gate output shows the actual figures against the thresholds (e.g. `CRAP max 9.4 > 7 → FAIL (3 functions)`)
 - [ ] Tests in `scripts/tests/`
 
@@ -105,3 +108,4 @@ The goal is to stop a **stuck** agent without interrupting a **slow** one.
 
 - [ ] README findings F1–F11: mark which ones the harness resolves (F1 partly, F2, F3, F5, F11)
 - [ ] CI: run `scripts/tests` and the gates in GitHub Actions
+- [ ] mutmut 3.9 can also run natively on Windows (`process_isolation = "spawn"`, which it calls the slowest mode). WSL with `fork` stays the default; Windows could be a fallback. If wanted, drop the `sys_platform != 'win32'` marker on mutmut.

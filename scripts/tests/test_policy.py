@@ -1,7 +1,8 @@
 import json
 
-import policy
 import pytest
+
+import policy
 from policy import REPO_ROOT, ROLES, VENV_PYTHON
 
 CODER, CLEANER, HARDENER, QA = (ROLES[r] for r in ("coder", "cleaner", "hardener", "qa"))

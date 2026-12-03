@@ -172,7 +172,9 @@ def purge_tool_caches(root: Path) -> None:
     """Delete tool caches so every gate starts from the same state."""
     import shutil
 
-    out = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory").stdout
+    out = git(
+        root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"
+    ).stdout
     for rel in sorted((p for p in out.split("\0") if p), reverse=True):
         # `--directory` lists a whole ignored folder as "dir/": test a file inside it.
         probe = rel + "x" if rel.endswith("/") else rel
