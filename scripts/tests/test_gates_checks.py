@@ -271,6 +271,12 @@ def test_cleaner_gate_includes_coverage() -> None:
     assert gates.STAGE_CHECKS["cleaner"] == ("lint", "crap", "coverage", "unit")
 
 
+def test_every_stage_gate_includes_lint_and_unit() -> None:
+    for stage, checks in gates.STAGE_CHECKS.items():
+        assert checks[0] == "lint", stage
+        assert checks[-1] == "unit", stage
+
+
 FEATURE = """Feature: Classify
   Scenario: Negative numbers
     Given the number -1

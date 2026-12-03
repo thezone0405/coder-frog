@@ -155,6 +155,8 @@ ROLES: dict[str, Role] = {
         commands=(
             _PYTEST,
             _UNIT,
+            _ruff_format(*(t.removesuffix("/**") for t in _TESTS)),
+            _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
             _gate("mutation", "mutmut in WSL (all, or the given mutant names)", True),
             _gate("hardener", "the exact gate for your stage"),
         ),
@@ -165,6 +167,8 @@ ROLES: dict[str, Role] = {
         commands=(
             _PYTEST,
             _UNIT,
+            _ruff_format("tests/acceptance", "tests/e2e"),
+            _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
             _gate("bdd", "pytest-bdd acceptance suite for all of specs/features/"),
             _gate("qa", "the exact gate for your stage"),
         ),

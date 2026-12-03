@@ -44,8 +44,8 @@ CHECKS = ("unit", "lint", "crap", "coverage", "mutation", "bdd")
 STAGE_CHECKS: dict[str, tuple[str, ...]] = {
     "coder": ("lint", "unit"),
     "cleaner": ("lint", "crap", "coverage", "unit"),
-    "hardener": ("mutation", "unit"),
-    "qa": ("bdd", "unit"),
+    "hardener": ("lint", "mutation", "unit"),
+    "qa": ("lint", "bdd", "unit"),
 }
 
 # mutmut statuses (mutmut/stats.py) grouped by what they mean for the gate.

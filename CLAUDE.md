@@ -453,8 +453,8 @@ Each role may create, modify or delete only the paths in its scope. Everything e
 |---|---|---|
 | Coder | `src/coder_frog/**`, `tests/unit/**`, `tests/contract/**`, `tests/replay/**`, `tests/fakes/**` | ruff check, ruff format, mypy, import-linter, unit tests |
 | Cleaner | `src/coder_frog/**`, `tests/unit/**` | lint + CRAP ≤ `crap_max` + 100% line and branch coverage, unit tests |
-| Hardener | `tests/unit/**`, `tests/contract/**`, `tests/replay/**`, `tests/fakes/**` | mutmut survivors ≤ max, unit tests |
-| QA | `tests/acceptance/**`, `tests/e2e/**` | pytest-bdd on all of `specs/features/`, unit tests |
+| Hardener | `tests/unit/**`, `tests/contract/**`, `tests/replay/**`, `tests/fakes/**` | lint, mutmut survivors ≤ max, unit tests |
+| QA | `tests/acceptance/**`, `tests/e2e/**` | lint, pytest-bdd on all of `specs/features/`, unit tests |
 
 **Protected for every agent:** `**/*.feature`, `CLAUDE.md`, `README.md`, `pyproject.toml`, `poetry.lock`, `.claude/**`, `scripts/**`, `.github/**`, import-linter and tool configuration, `tests/fixtures/**`, `.frog/**` and `.frog-dev/**`.
 
@@ -462,7 +462,7 @@ Each role may create, modify or delete only the paths in its scope. Everything e
 
 Every layer below is required. Prompts only describe the rules and never enforce them.
 
-1. **Tool and permission rules.** Each agent runs with `claude -p --permission-mode dontAsk --setting-sources project --settings .claude/harness.settings.json`. It gets a fixed tool list, `Edit(<glob>)` allow rules for its write scope only, and `Bash` rules only for its own `scripts/gates.py` command, the test commands the harness lists and, for the Coder and Cleaner, `ruff format` on exactly their own folders. `permissions.deny` rules cover the protected list, and deny always wins.
+1. **Tool and permission rules.** Each agent runs with `claude -p --permission-mode dontAsk --setting-sources project --settings .claude/harness.settings.json`. It gets a fixed tool list, `Edit(<glob>)` allow rules for its write scope only, and `Bash` rules only for its own `scripts/gates.py` command, the test commands the harness lists and `ruff format` on exactly its own folders. `permissions.deny` rules cover the protected list, and deny always wins.
 2. **Guard hook.** `.claude/hooks/guard_paths.py` runs before every file-editing tool. It normalizes the path (absolute, then relative to the repo, forward slashes, case-folded on Windows) and checks it against the role's scope and the protected list. It **fails closed**: if it can't decide, it blocks. That includes a missing or unknown `FROG_DEV_ROLE` and a missing `FROG_DEV_PYTHON`, both set by the harness. It's configured only in `.claude/harness.settings.json`, never in `settings.json`, so interactive sessions don't load it. Bash commands must exactly match one of the role's commands (`scripts/policy.py`); extra arguments are limited to test paths, node ids and a few safe flags, and shell syntax (`;`, `&&`, redirects, `$(…)`) is rejected.
 3. **Post-run diff.** After each agent run and before any gate, the harness compares the working tree against its snapshot. Git-ignored protected paths are hashed directly, because `git status` never lists them. Out-of-scope changes are reverted, and the attempt fails and counts as an iteration.
 4. **Gates are read-only.** Agents may run their own stage's gate to check their work, but `scripts/` and all configuration are protected, so they can't change what the gate checks. Gates read the reports, not only exit codes. Each report is deleted before its command runs, and a missing report fails the gate. The unit gate needs at least one collected test, with no failures or errors. The coverage check counts every file in `src/coder_frog/`, imported by a test or not, and `# pragma: no cover` / `# pragma: no branch` have no effect (only `...` stub bodies and `if TYPE_CHECKING:` blocks are excluded, in `pyproject.toml`).

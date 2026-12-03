@@ -182,7 +182,7 @@ def test_cleaner_may_run_the_coverage_check() -> None:
 
 
 def test_ruff_format_covers_exactly_the_write_scope() -> None:
-    for role in (CODER, CLEANER):
+    for role in (CODER, CLEANER, HARDENER, QA):
         (command,) = [c for c in role.commands if " -m ruff format " in c.text]
         assert not command.takes_args
         folders = command.text.split(" -m ruff format ")[1].split()

@@ -33,12 +33,12 @@ Progress tracker for the dev-only harness described in `CLAUDE.md` §8. Tick ite
 
 Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. The harness agents create them from `specs/features/`; the harness never pre-builds them.
 
-## B. Gates: `scripts/gates.py`, `scripts/crap.py`
+## B. Gates: `scripts/gates.py`, `scripts/crap.py` (4f7607f)
 
 - [x] Command runner `scripts/proc.py`: argument list (no shell), fixed `cwd`, explicit env (allow-list plus pinned `PYTHONHASHSEED=0`, `TZ=UTC`, `LC_ALL=C.UTF-8`), live output streaming, full output recorded, timeout that kills the whole process tree. Reusable by the agent runner (C).
 - [x] Settings in one place: `scripts/harness_config.py` (thresholds, command timeouts, WSL settings, project layout)
 - [x] `unit`: pytest + JUnit XML, on `tests/unit`, `tests/contract`, `tests/replay`. Pass = exit 0, 0 failures, 0 errors, ≥ 1 test run; skips counted and shown
-- [x] `lint`: `ruff check` (JSON), `ruff format --check` (JSON), mypy (JSON), import-linter, on the package and `tests/`. The Coder and Cleaner may run `ruff format` on exactly their own write-scope folders (fixed command, no arguments). Any tool that doesn't produce a usable result fails the check.
+- [x] `lint`: `ruff check` (JSON), `ruff format --check` (JSON), mypy (JSON), import-linter, on the package and `tests/`. Every role may run `ruff format` on exactly its own write-scope folders (fixed command, no arguments). Any tool that doesn't produce a usable result fails the check.
 - [x] `crap`: coverage JSON + `radon cc -j` → CRAP per function, threshold `crap_max` 7. The `def` line doesn't count as coverage (it runs on import); radon's duplicate method entries are counted once.
 - [x] CRAP report `crap-report.json`, shaped like crap4ts: config, summary (totals, exceeding count and %, average, median, max with risk level, worst function, risk distribution, CRAP load), and per function its span, complexity, coverage %, CRAP with risk level, threshold, `exceeds`, uncovered lines and branches, and for offenders what would pass (minimum coverage at its complexity, maximum complexity at its coverage). No timestamp, sorted, so the same code gives the same file. Risk levels: low ≤ 5, acceptable ≤ `crap_max`, moderate ≤ 30, high > 30. CRAP load = total excess over `crap_max`. The gate's findings (the agent's input) hold only the offenders, worst first.
 - [x] Considered and not used: `crap4py` 0.1.1 (text output only; on a probe it gave an untested function 100% coverage, because it counts only branches, and gave one class's method another class's complexity, because it matches methods by bare name) and `pytest-crap` 0.3.0 (terminal tables only; counts blank and docstring lines as uncovered). radon and coverage.py stay the measuring tools; `crap.py` only joins them.
@@ -46,7 +46,7 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [x] Mutation scope (D7): `full` (default) or `changed` (`--base <commit>`): only files differing from the base, run as `<module>.x*` globs. Nothing changed → passes with "nothing to mutate", so the harness can skip the Hardener. Every summary states the scope.
 - [x] `bdd`: pytest-bdd (JUnit + cucumber JSON) on `tests/acceptance`; every scenario in `specs/features/` must be bound to a test and pass. Unbound scenarios are listed.
 - [x] `coverage`: 100% line and branch coverage of the package by the unit tests (`COVERAGE_MIN_PERCENT`). Files no test imports count as 0%. `# pragma: no cover` / `no branch` are disabled in `pyproject.toml`; only `...` stub bodies and `if TYPE_CHECKING:` blocks are excluded. Findings list each incomplete file with its missing lines and branches.
-- [x] Stage gates `coder` (lint + unit), `cleaner` (lint + crap + coverage + unit), `hardener` (mutation + unit), `qa` (bdd + unit). All checks run even after one fails, so the next agent gets every fact.
+- [x] Stage gates `coder` (lint + unit), `cleaner` (lint + crap + coverage + unit), `hardener` (lint + mutation + unit), `qa` (lint + bdd + unit). Every gate lints, so tests written by the Hardener and QA are checked too. All checks run even after one fails, so the next agent gets every fact.
 - [x] Every check deletes its report before running; a missing report fails the check
 - [x] No product code yet: each check reports it as a fact ("src/coder_frog doesn't exist yet", "0 tests (none of tests/unit, … exist yet)", "no .feature files") and fails, without crashing
 - [x] Output shows the figures against the thresholds, e.g. `crap: 4 functions, max CRAP 20.00 vs crap_max 7, 1 over -> FAIL`
@@ -112,7 +112,6 @@ The goal is to stop a **stuck** agent without interrupting a **slow** one.
 
 ## Open questions
 
-- [ ] Lint isn't part of the Hardener or QA gates, so tests they write aren't checked by ruff/mypy. Add `lint` to those gates?
 - [ ] Pylint for the Cleaner: dropped for now in favour of the detailed CRAP report. Revisit later as ruff's `PL` rules in the shared lint check.
 - [ ] README findings F1–F11: mark which ones the harness resolves (F1 partly, F2, F3, F5, F11)
 - [ ] CI: run `scripts/tests` and the gates in GitHub Actions
