@@ -45,6 +45,14 @@ relative_files = true
 [tool.coverage.report]
 skip_empty = true
 show_missing = true
+# Replaces coverage.py's defaults to drop "# pragma: no cover": the Cleaner gate
+# requires 100% and agents must not exclude code from it. Kept: `...` stub bodies
+# (Protocols, overloads) and `if TYPE_CHECKING:` blocks, which never run.
+exclude_lines = [
+    '^\s*(((async )?def .*?)?[\])]+(\s*->.*?)?:\s*)?\.\.\.\s*(#|$)',
+    '^\s*if (typing\.)?TYPE_CHECKING:',
+]
+partial_branches = []  # likewise drops "# pragma: no branch"
 
 [tool.mutmut]
 source_paths = ["src/coder_frog/"]

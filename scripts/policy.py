@@ -76,6 +76,8 @@ TOOL_CACHES: tuple[str, ...] = (
     "coverage.xml",
     "htmlcov/**",
     "mutants/**",
+    # Reports from gates an agent runs itself (harness_config.SCRATCH_REPORT_DIR)
+    ".frog-dev/scratch/**",
 )
 
 
@@ -113,11 +115,26 @@ _UNIT = _gate("unit", "the unit-test check every gate includes")
 
 _TESTS = ("tests/unit/**", "tests/contract/**", "tests/replay/**", "tests/fakes/**")
 
+
+def _ruff_format(*folders: str) -> Command:
+    """Format exactly the role's own folders. No arguments, so it can't touch anything else."""
+    return Command(
+        f"{VENV_PYTHON} -m ruff format {' '.join(folders)}",
+        False,
+        "format your code (folders that don't exist yet are reported and skipped)",
+    )
+
+
 ROLES: dict[str, Role] = {
     "coder": Role(
         "coder",
         write_scope=("src/coder_frog/**", *_TESTS),
-        commands=(_PYTEST, _UNIT, _gate("coder", "the exact gate for your stage")),
+        commands=(
+            _PYTEST,
+            _UNIT,
+            _ruff_format("src/coder_frog", *(t.removesuffix("/**") for t in _TESTS)),
+            _gate("coder", "the exact gate for your stage"),
+        ),
     ),
     "cleaner": Role(
         "cleaner",
@@ -125,8 +142,10 @@ ROLES: dict[str, Role] = {
         commands=(
             _PYTEST,
             _UNIT,
-            _gate("lint", "ruff, mypy and import-linter"),
+            _ruff_format("src/coder_frog", "tests/unit"),
+            _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
             _gate("crap", "coverage + complexity → CRAP report"),
+            _gate("coverage", "line + branch coverage of the package; 100% required"),
             _gate("cleaner", "the exact gate for your stage"),
         ),
     ),
@@ -232,7 +251,8 @@ def to_repo_relative(raw: str, cwd: str | None = None) -> str | None:
 
 # Shell syntax that could chain, redirect or substitute commands.
 _SHELL_META = re.compile(r"[;&|<>$`\\\n\r'\"(){}*?!~#]")
-_SAFE_ARG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./:\[\]=,-]*$")
+# `ǁ` (U+01C1) appears in mutmut's names for method mutants: `pkg.mod.xǁClassǁmethod__mutmut_1`.
+_SAFE_ARG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./:\[\]=,ǁ-]*$")
 _SAFE_FLAGS = frozenset({"-q", "-qq", "-v", "-vv", "-x", "-ra", "--lf", "--ff", "--no-header"})
 
 

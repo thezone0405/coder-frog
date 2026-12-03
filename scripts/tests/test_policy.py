@@ -102,6 +102,7 @@ class TestAllowedCommand:
             (CODER, f"{VENV_PYTHON} -m pytest"),
             (CODER, f"{VENV_PYTHON} -m pytest -q tests/unit/test_x.py::test_a[1-2]"),
             (HARDENER, f"{VENV_PYTHON} scripts/gates.py mutation coder_frog.x.y__mutmut_3"),
+            (HARDENER, f"{VENV_PYTHON} scripts/gates.py mutation coder_frog.m.xǁKǁrun__mutmut_2"),
             (QA, f"{VENV_PYTHON} scripts/gates.py bdd"),
         ],
     )
@@ -128,10 +129,33 @@ class TestAllowedCommand:
             (CODER, "wsl.exe -d Ubuntu"),
             (CODER, f"{VENV_PYTHON} -m pytest\nrm -rf src"),
             (CLEANER, f"{VENV_PYTHON} scripts/gates.py coder"),
+            (CODER, f"{VENV_PYTHON} scripts/gates.py coverage"),
+            (CLEANER, f"{VENV_PYTHON} -m ruff format src/coder_frog tests/unit scripts"),
+            (CLEANER, f"{VENV_PYTHON} -m ruff format ."),
+            (CLEANER, f"{VENV_PYTHON} -m ruff check --fix"),
+            (HARDENER, f"{VENV_PYTHON} -m ruff format src/coder_frog tests/unit"),
+            (CLEANER, f"{VENV_PYTHON} scripts/gates.py coverage extra"),
         ],
     )
     def test_blocked(self, role: policy.Role, command: str) -> None:
         assert policy.allowed_command(role, command) is None
+
+
+def test_agent_gate_reports_are_tolerated_tool_caches() -> None:
+    assert policy.is_tool_cache(".frog-dev/scratch/reports/unit.xml")
+    assert not policy.is_tool_cache(".frog-dev/runs/1/events.jsonl")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"{VENV_PYTHON} scripts/gates.py mutation coder_frog.*",
+        f"{VENV_PYTHON} scripts/gates.py mutation --report-dir=src",
+        f"{VENV_PYTHON} scripts/gates.py hardener --mutation-scope changed",
+    ],
+)
+def test_agents_cant_pass_gate_options_or_globs(command: str) -> None:
+    assert policy.allowed_command(HARDENER, command) is None
 
 
 def test_write_scopes_are_not_protected() -> None:
@@ -151,3 +175,16 @@ def test_allowed_tool_rules() -> None:
 def test_harness_settings_deny_list_matches_policy() -> None:
     settings = json.loads((REPO_ROOT / ".claude" / "harness.settings.json").read_text("utf-8"))
     assert settings["permissions"]["deny"] == policy.deny_rules()
+
+
+def test_cleaner_may_run_the_coverage_check() -> None:
+    assert policy.allowed_command(CLEANER, f"{VENV_PYTHON} scripts/gates.py coverage") is not None
+
+
+def test_ruff_format_covers_exactly_the_write_scope() -> None:
+    for role in (CODER, CLEANER):
+        (command,) = [c for c in role.commands if " -m ruff format " in c.text]
+        assert not command.takes_args
+        folders = command.text.split(" -m ruff format ")[1].split()
+        assert sorted(f"{f}/**" for f in folders) == sorted(role.write_scope)
+        assert policy.allowed_command(role, command.text) is not None

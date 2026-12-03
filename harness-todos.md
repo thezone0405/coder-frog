@@ -35,18 +35,23 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 
 ## B. Gates: `scripts/gates.py`, `scripts/crap.py`
 
-- [ ] Command runner: argument list (no shell), fixed `cwd`, explicit env (`PYTHONHASHSEED=0`, `TZ=UTC`, `LC_ALL=C.UTF-8`), live output streaming, full output recorded, timeout
-- [ ] `unit`: pytest + JUnit XML. Pass = exit 0, 0 failures, 0 errors, ≥ 1 test; skips counted and shown
-- [ ] `lint`: ruff (JSON output), mypy, import-linter
-- [ ] `crap`: coverage JSON + `radon cc -j` → CRAP per function (`comp² × (1 − cov)³ + comp`), threshold `crap_max` 7
-- [ ] `mutation`: mutmut through `wsl.exe` (pinned distro, cwd, env), surviving mutants listed with their diffs; optional mutant names for targeted runs; check the WSL venv matches `poetry.lock`
-- [ ] Mutation scope (D7): `full` (default) mutates all of `src/coder_frog/`; `changed` mutates only `src/coder_frog/**/*.py` files that differ between the run's base commit and the current tree (sorted). The pre-run and the gate use the same scope. With `changed` and no changed source files, the Hardener stage is skipped with that reason. The gate output and the run summary always state the scope, so a `changed` pass is never mistaken for a full one.
-- [ ] `bdd`: pytest-bdd on all of `specs/features/`, per-scenario results
-- [ ] Stage gates `coder`, `cleaner`, `hardener`, `qa`, each with the unit check included
-- [ ] Every check deletes its report before running; a missing report fails the gate
-- [ ] Handle a project with no product code yet (the first Coder run): `src/coder_frog/` and `tests/` don't exist. The pre-run reports that as a fact ("no package, 0 tests") instead of crashing. The gate still fails until the Coder has created them. Covers pytest (exit 5, no tests; `testpaths` missing), mypy (`files` missing), import-linter (root package missing) and mutmut (`source_paths` and test folders missing).
-- [ ] Gate output shows the actual figures against the thresholds (e.g. `CRAP max 9.4 > 7 → FAIL (3 functions)`)
-- [ ] Tests in `scripts/tests/`
+- [x] Command runner `scripts/proc.py`: argument list (no shell), fixed `cwd`, explicit env (allow-list plus pinned `PYTHONHASHSEED=0`, `TZ=UTC`, `LC_ALL=C.UTF-8`), live output streaming, full output recorded, timeout that kills the whole process tree. Reusable by the agent runner (C).
+- [x] Settings in one place: `scripts/harness_config.py` (thresholds, command timeouts, WSL settings, project layout)
+- [x] `unit`: pytest + JUnit XML, on `tests/unit`, `tests/contract`, `tests/replay`. Pass = exit 0, 0 failures, 0 errors, ≥ 1 test run; skips counted and shown
+- [x] `lint`: `ruff check` (JSON), `ruff format --check` (JSON), mypy (JSON), import-linter, on the package and `tests/`. The Coder and Cleaner may run `ruff format` on exactly their own write-scope folders (fixed command, no arguments). Any tool that doesn't produce a usable result fails the check.
+- [x] `crap`: coverage JSON + `radon cc -j` → CRAP per function, threshold `crap_max` 7. The `def` line doesn't count as coverage (it runs on import); radon's duplicate method entries are counted once.
+- [x] CRAP report `crap-report.json`, shaped like crap4ts: config, summary (totals, exceeding count and %, average, median, max with risk level, worst function, risk distribution, CRAP load), and per function its span, complexity, coverage %, CRAP with risk level, threshold, `exceeds`, uncovered lines and branches, and for offenders what would pass (minimum coverage at its complexity, maximum complexity at its coverage). No timestamp, sorted, so the same code gives the same file. Risk levels: low ≤ 5, acceptable ≤ `crap_max`, moderate ≤ 30, high > 30. CRAP load = total excess over `crap_max`. The gate's findings (the agent's input) hold only the offenders, worst first.
+- [x] Considered and not used: `crap4py` 0.1.1 (text output only; on a probe it gave an untested function 100% coverage, because it counts only branches, and gave one class's method another class's complexity, because it matches methods by bare name) and `pytest-crap` 0.3.0 (terminal tables only; counts blank and docstring lines as uncovered). radon and coverage.py stay the measuring tools; `crap.py` only joins them.
+- [x] `mutation`: mutmut through `wsl.exe` (pinned distro, cwd, env); checks the WSL venv matches `poetry.lock`; survivors listed with their diffs (first 30). `no tests` counts as surviving; `suspicious`, `segfault` and `not checked` fail the gate as unresolved. Targeted runs take mutant names.
+- [x] Mutation scope (D7): `full` (default) or `changed` (`--base <commit>`): only files differing from the base, run as `<module>.x*` globs. Nothing changed → passes with "nothing to mutate", so the harness can skip the Hardener. Every summary states the scope.
+- [x] `bdd`: pytest-bdd (JUnit + cucumber JSON) on `tests/acceptance`; every scenario in `specs/features/` must be bound to a test and pass. Unbound scenarios are listed.
+- [x] `coverage`: 100% line and branch coverage of the package by the unit tests (`COVERAGE_MIN_PERCENT`). Files no test imports count as 0%. `# pragma: no cover` / `no branch` are disabled in `pyproject.toml`; only `...` stub bodies and `if TYPE_CHECKING:` blocks are excluded. Findings list each incomplete file with its missing lines and branches.
+- [x] Stage gates `coder` (lint + unit), `cleaner` (lint + crap + coverage + unit), `hardener` (mutation + unit), `qa` (bdd + unit). All checks run even after one fails, so the next agent gets every fact.
+- [x] Every check deletes its report before running; a missing report fails the check
+- [x] No product code yet: each check reports it as a fact ("src/coder_frog doesn't exist yet", "0 tests (none of tests/unit, … exist yet)", "no .feature files") and fails, without crashing
+- [x] Output shows the figures against the thresholds, e.g. `crap: 4 functions, max CRAP 20.00 vs crap_max 7, 1 over -> FAIL`
+- [x] Tests in `scripts/tests/`: parsers, CRAP maths, the command runner (env, streaming, timeout kills the tree), and every check run for real against a throwaway sample project. The real mutmut runs are opt-in (`FROG_DEV_MUTATION_TESTS=1`) and pass through WSL.
+- [ ] A timeout kills `wsl.exe`, but whether that also stops mutmut inside Linux isn't verified. mutmut has its own per-mutant timeouts; check this before relying on the 90-minute limit.
 
 ## C. Agent runner
 
@@ -77,7 +82,8 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [ ] Logs: `.frog-dev/runs/<n>/events.jsonl`, `run.log`, transcripts, reports; end-of-run summary
 - [ ] CLI: `--feature <path>`, `--stage a,b`, `--no-commit`, `--mutation-scope full|changed` (default `full`, D7)
 - [ ] Record the base commit at the start of the run (used by `--mutation-scope changed`)
-- [ ] Don't purge `mutants/` between Hardener attempts (it holds mutmut's incremental results); purge it only at the start of a run
+- [ ] Don't purge `mutants/` between Hardener attempts (it holds mutmut's incremental results); purge it only at the start of a run. `workspace.purge_tool_caches` needs a `keep` option for this.
+- [ ] The harness calls `gates.run_stage` / `gates.run_check` in-process with a per-run `report_dir` under `.frog-dev/runs/<n>/reports/`; agents' own gate runs go to `.frog-dev/scratch/`
 - [ ] Tests with a scripted fake agent in `scripts/tests/`
 
 ## F. Inputs and setup
@@ -106,6 +112,8 @@ The goal is to stop a **stuck** agent without interrupting a **slow** one.
 
 ## Open questions
 
+- [ ] Lint isn't part of the Hardener or QA gates, so tests they write aren't checked by ruff/mypy. Add `lint` to those gates?
+- [ ] Pylint for the Cleaner: dropped for now in favour of the detailed CRAP report. Revisit later as ruff's `PL` rules in the shared lint check.
 - [ ] README findings F1–F11: mark which ones the harness resolves (F1 partly, F2, F3, F5, F11)
 - [ ] CI: run `scripts/tests` and the gates in GitHub Actions
 - [ ] mutmut 3.9 can also run natively on Windows (`process_isolation = "spawn"`, which it calls the slowest mode). WSL with `fork` stays the default; Windows could be a fallback. If wanted, drop the `sys_platform != 'win32'` marker on mutmut.
