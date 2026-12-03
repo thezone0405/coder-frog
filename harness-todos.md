@@ -81,7 +81,8 @@ Progress tracker for the dev-only harness described in `CLAUDE.md` §8. Tick ite
 
 - [ ] First spec in `specs/features/`, written by a human. Suggested first slice: `frog validate`.
 - [ ] Run `scripts/wsl_setup.sh` once (installs uv 0.13.10 per user, Python 3.12.2 and the locked deps into `~/.venvs/coder-frog`):
-      `wsl.exe -d Ubuntu --cd "/mnt/c/Users/My PC/coder-frog" --exec bash scripts/wsl_setup.sh`
+      PowerShell: `wsl.exe -d Ubuntu --cd "/mnt/c/Users/My PC/coder-frog" --exec bash scripts/wsl_setup.sh`
+      Git Bash: prefix with `MSYS_NO_PATHCONV=1` (otherwise Git Bash rewrites the `/mnt/c/...` path)
 
 ## Timeouts (D6)
 

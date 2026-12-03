@@ -7,8 +7,19 @@
 # No sudo needed: uv installs per user. Safe to re-run; it re-syncs only when
 # poetry.lock changed.
 #
-# From Windows:  wsl.exe -d Ubuntu --cd "<repo>" --exec bash scripts/wsl_setup.sh
+# From PowerShell:
+#   wsl.exe -d Ubuntu --cd "/mnt/c/<path to repo>" --exec bash scripts/wsl_setup.sh
+# From Git Bash, stop it rewriting the /mnt/c path first:
+#   MSYS_NO_PATHCONV=1 wsl.exe -d Ubuntu --cd "/mnt/c/<path to repo>" --exec bash scripts/wsl_setup.sh
 set -euo pipefail
+
+# Must run inside WSL/Linux. Under Git Bash or MSYS it would install Windows
+# binaries into the Windows profile instead.
+if [ "$(uname -s)" != "Linux" ]; then
+  echo "wsl_setup.sh must run inside WSL (Linux), but this shell is $(uname -s)." >&2
+  echo "Run it through wsl.exe; see the commands at the top of this script." >&2
+  exit 1
+fi
 
 UV_VERSION="0.13.10"
 POETRY_VERSION="2.5.2"
