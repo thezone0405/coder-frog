@@ -112,7 +112,8 @@ class CommandRun:
 LineSink = Callable[[str], None]
 
 
-def _kill_tree(proc: subprocess.Popen[str]) -> None:
+def kill_tree(proc: subprocess.Popen[str]) -> None:
+    """Kill the process and everything it started."""
     if sys.platform == "win32":  # sys.platform so mypy knows which branch applies
         subprocess.run(
             ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -168,7 +169,7 @@ def run(
         proc.wait(timeout=timeout_s)
     except subprocess.TimeoutExpired:
         timed_out = True
-        _kill_tree(proc)
+        kill_tree(proc)
         proc.wait()
     reader.join(timeout=10)
     return CommandRun(

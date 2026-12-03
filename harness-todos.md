@@ -55,15 +55,21 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [x] Tests in `scripts/tests/`: parsers, CRAP maths, the command runner (env, streaming, timeout kills the tree), and every check run for real against a throwaway sample project. The real mutmut runs are opt-in (`FROG_DEV_MUTATION_TESTS=1`) and pass through WSL.
 - [ ] A timeout kills `wsl.exe`, but whether that also stops mutmut inside Linux isn't verified. mutmut has its own per-mutant timeouts; check this before relying on the 90-minute limit.
 
-## C. Agent runner
+## C. Agent runner: `scripts/agent_runner.py`
 
-- [ ] Run `claude -p --model sonnet --permission-mode dontAsk --setting-sources project --settings .claude/harness.settings.json --tools … --allowedTools … --max-turns …`
-- [ ] Prompt sent through stdin (Windows command-line length limit); `CLAUDECODE` removed from the environment
-- [ ] Env per agent: `FROG_DEV_ROLE`, `FROG_DEV_PYTHON`, plus the Bash tool timeout env vars (see Timeouts)
-- [ ] Stream `--output-format stream-json`: show each tool call live, save the full transcript
-- [ ] Timeouts (D6): idle, per tool call and overall; on timeout, kill the whole process tree and record it as an `AgentTimedOut` iteration
-- [ ] Stop hook: the agent can't finish while `gates.py unit` fails (bounded by max turns)
-- [ ] Add the Stop hook to `.claude/harness.settings.json` once `gates.py` exists
+- [x] `claude -p --model sonnet --permission-mode dontAsk --setting-sources project --settings .claude/harness.settings.json --tools Read Glob Grep Edit Write Bash --allowedTools <policy rules> --max-turns <role> --strict-mcp-config --no-session-persistence --output-format stream-json --verbose --include-hook-events`. Never `--bare` (it skips hooks).
+- [x] On Windows the real `claude.exe` behind the npm `.cmd` shim is run, never the shim (cmd.exe re-parses arguments)
+- [x] Prompt sent through stdin and saved first (`prompt.md`); `CLAUDECODE` and every variable outside proc.py's allow-list are dropped
+- [x] Env per agent: `FROG_DEV_ROLE`, `FROG_DEV_PYTHON` (absolute), `BASH_DEFAULT_TIMEOUT_MS` = `BASH_MAX_TIMEOUT_MS` = the role's tool-call limit minus 60 s, so a long command times out inside Claude Code before the harness kills the agent
+- [x] Stream read live: tool calls, results, errors, hooks and messages shown as short lines; every line saved to `transcript.jsonl`; also `command.json`, `stderr.txt`, `run.json`
+- [x] Timeouts (D6): idle, one tool call or hook (from `hook_started` to `hook_response`, so the Stop hook's unit run isn't idle), overall; the whole process tree is killed. Settings in `harness_config.py` (`MAX_TURNS`, `AGENT_TIMEOUTS`)
+- [x] Outcomes: finished, max_turns, failed, timed_out (with which limit), crashed, could_not_start. The agent's final message and claimed edits are recorded, never trusted.
+- [x] The working directory is resolved to its long path: with a Windows 8.3 short path (`MYPC~1`) Claude Code refused every in-scope edit, because the relative `Edit(<glob>)` rules didn't match (found in a live run)
+- [x] Stop hook `.claude/hooks/stop_gate.py` in `.claude/harness.settings.json` (timeout 660 s): runs the unit check; blocks the stop with the failing tests while it fails; fails closed
+- [x] Checked live (Claude Code 2.1.334): `--max-turns` is hidden from `--help` but enforced (`error_max_turns`); a blocked stop costs a turn; the guard hook blocks out-of-scope Bash; in-scope writes work; the Stop hook lets the agent finish once the tests pass
+- [x] Tests: a scripted fake `claude` (`scripts/tests/fake_claude.py`) for every outcome and timeout, the tree kill and the records; the Stop hook for real in a throwaway project; a real agent in a sandbox copy of the repo, opt-in (`FROG_DEV_AGENT_TESTS=1`, about $0.02)
+- [ ] Sign-in: agents use the existing Claude Code login (found through `USERPROFILE`). Passing `ANTHROPIC_API_KEY` instead isn't supported yet.
+- [ ] Optional cost cap per agent (`--max-budget-usd`), not set
 
 ## D. Agent inputs
 

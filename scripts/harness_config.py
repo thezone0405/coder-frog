@@ -30,7 +30,40 @@ COMMAND_TIMEOUTS_S: dict[str, int] = {
     "bdd": 20 * 60,
 }
 
-# --- Mutation testing in WSL (§8.5) -------------------------------------------
+# --- Agents (D3, D6) ------------------------------------------------------------
+
+AGENT_MODEL = "sonnet"
+# Built-in tools an agent has at all; what it may do with them is set per role in policy.py.
+AGENT_TOOLS = ("Read", "Glob", "Grep", "Edit", "Write", "Bash")
+MAX_TURNS: dict[str, int] = {"coder": 30, "cleaner": 25, "hardener": 20, "qa": 20}
+
+
+@dataclass(frozen=True)
+class AgentTimeouts:
+    """Stop a stuck agent, not a slow one (D6).
+
+    idle_s: no output at all while no tool call or hook is running.
+    tool_call_s: one tool call (or hook) running, measured from its start.
+    overall_s: the whole agent run, as a last resort.
+    """
+
+    idle_s: float
+    tool_call_s: float
+    overall_s: float
+
+
+AGENT_TIMEOUTS: dict[str, AgentTimeouts] = {
+    "coder": AgentTimeouts(idle_s=10 * 60, tool_call_s=15 * 60, overall_s=60 * 60),
+    "cleaner": AgentTimeouts(idle_s=10 * 60, tool_call_s=15 * 60, overall_s=60 * 60),
+    "hardener": AgentTimeouts(idle_s=10 * 60, tool_call_s=45 * 60, overall_s=120 * 60),
+    "qa": AgentTimeouts(idle_s=10 * 60, tool_call_s=15 * 60, overall_s=60 * 60),
+}
+# Claude Code's own Bash timeout is set this much below the tool-call limit, so a long
+# command ends with a timeout message to the agent before the harness has to kill it.
+BASH_TIMEOUT_MARGIN_S = 60
+# The Stop hook runs the unit check; this must match "timeout" in .claude/harness.settings.json.
+STOP_HOOK_TIMEOUT_S = 11 * 60
+
 
 WSL_DISTRO = "Ubuntu"
 WSL_VENV = ".venvs/coder-frog"  # relative to the WSL user's home; see scripts/wsl_setup.sh

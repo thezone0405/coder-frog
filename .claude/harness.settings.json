@@ -43,6 +43,17 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$FROG_DEV_PYTHON\" \"$CLAUDE_PROJECT_DIR/.claude/hooks/stop_gate.py\" || exit 2",
+            "timeout": 660
+          }
+        ]
+      }
     ]
   }
 }
