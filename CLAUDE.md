@@ -434,7 +434,7 @@ Add `adapters/driven/language_support/<lang>/` and any missing report parsers, p
 
 ## 8. Internal development harness
 
-Until coder-frog can run its own pipeline, a dev-only harness drives Coder → Cleaner → Hardener → QA on **this** repository. It follows the same principles as the product (§1–§3): every agent starts with a fresh context and gets facts only, no agent's output reaches another agent, gates are decided by tool results, and every loop is bounded (default limits from §2.2). It's scaffolding. Once `frog` works, it's replaced by `frog` running on this repo.
+Until coder-frog can run its own pipeline, a dev-only harness drives Coder → Cleaner → Hardener → QA on **this** repository. It follows the same principles as the product (§1–§3): every agent starts with a fresh context and gets facts only, no agent's output reaches another agent, gates are decided by tool results, and every loop is bounded (§8.6). It's scaffolding. Once `frog` works, it's replaced by `frog` running on this repo.
 
 This section is about the internal harness only. It doesn't change the product: `frog` itself still writes nothing outside `.frog/` in a target project (§4.4).
 
@@ -472,9 +472,18 @@ Every layer below is required. Prompts only describe the rules and never enforce
 - **One commit per stage that passes**, in pipeline order. It contains exactly the files that stage changed according to the post-run diff, never the agent's own claim. Other staged or unstaged changes are left alone.
 - Commit messages: `feat(coder): …`, `refactor(cleaner): …`, `test(hardener): …`, `test(qa): …`, plus `(rework n)` on rework cycles. Each ends with the attribution trailer.
 - A skipped stage, or a stage that changed no files, makes no commit. A failed stage or a reached limit commits nothing and leaves its changes uncommitted for human review.
-- Before the first stage, any uncommitted changes to `specs/features/` are committed alone as `docs(spec): …`, so every run starts from a recorded spec.
+- The harness **refuses to run on `main`**. Each run creates its own `frog-dev/<n>` branch and commits there.
+- It **refuses to start with uncommitted changes** outside `specs/`. Uncommitted changes to `specs/features/` are committed first, alone, as `docs(spec): …`, so every run starts from a recorded spec.
 - The harness **never pushes**. `--no-commit` turns commits off for a run.
 
 ### 8.5 Mutation testing on Windows
 
 `mutmut` depends on `os.fork`, so it can't run natively on Windows. The Hardener's pre-run and gate run it in **WSL2 (Ubuntu)**, against the same checkout, using a separate Linux virtualenv provisioned from `poetry.lock`. `scripts/gates.py` calls `wsl.exe` itself with a pinned distro, `cwd` and environment. Agents never get direct access to `wsl.exe`. On Linux and in CI, `mutmut` runs natively.
+
+### 8.6 Models, limits and timeouts
+
+- **Model:** Sonnet for every role. **Max turns:** Coder 30, Cleaner 25, Hardener 20, QA 20.
+- **Iteration limits:** Coder 7, Cleaner 5, Hardener 5, QA 5, QA rework cycles 2. These differ from the product defaults in §2.2. A limit counts agent runs in total. An agent failure, timeout or tamper attempt uses up one. Stage counters reset on each rework cycle. Reaching a limit fails the run.
+- **Timeouts stop a stuck agent, not a slow one.** Each agent run has an idle limit (no activity while no tool call is running), a separate limit for one running tool call, and a generous overall limit. Full mutation runs (the Hardener's pre-run and gate) are run by the harness itself, never inside an agent. A timeout is recorded with its cause and counts as an iteration. Current values are in `harness-todos.md` (D6).
+- **Mutation scope:** `--mutation-scope full|changed`, default `full` (the whole `src/coder_frog/` package). `changed` mutates only the source files changed since the run's base commit. The Hardener's pre-run and gate always use the same scope, and the gate output and run summary always state it.
+- **No replay command.** Everything is recorded, but `replay` is a product feature of `frog`, not of the internal harness.
