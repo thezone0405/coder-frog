@@ -339,8 +339,15 @@ def test_bdd_reports_unbound_scenarios(sample_project: Build) -> None:
     assert not result.passed
     assert result.figures["unbound"] == 1
     assert result.findings == [
-        {"feature": "classify.feature", "scenario": "Zero", "status": "not bound to a test"}
+        {
+            "feature": "specs/features/classify.feature",
+            "scenario": "Zero",
+            "line": 6,
+            "status": "not bound to a test",
+        }
     ]
+    report = json.loads((root / result.figures["report"]).read_text("utf-8"))
+    assert [s["status"] for s in report["scenarios"]] == ["passed", "not bound to a test"]
 
 
 def test_bdd_reports_failing_scenarios(sample_project: Build) -> None:
@@ -354,9 +361,18 @@ def test_bdd_reports_failing_scenarios(sample_project: Build) -> None:
     result = gates.check_bdd(ctx_for(root))
     assert not result.passed
     assert result.figures["failing"] == 1
-    failing = [f for f in result.findings if f.get("scenario") == "Zero"]
-    assert failing[0]["status"] == "failed"
-    assert failing[0]["step"] == 'Then it is "positive"'
+    (failing,) = result.findings
+    assert failing["scenario"] == "Zero"
+    assert failing["line"] == 6
+    assert failing["status"] == "failed"
+    assert failing["test"] == "tests/acceptance/test_classify.py::test_zero"
+    assert failing["passed_steps"] == ["Given the number 0"]
+    assert failing["failed_step"] == 'Then it is "positive" (line 8)'
+    assert failing["error"].startswith("AssertionError: assert 'zero' == 'positive'")
+    assert failing["location"] == "tests/acceptance/test_classify.py:23"  # the assert in it_is
+    assert "site-packages" not in failing["traceback"]
+    assert "_pytest" not in failing["traceback"]
+    assert str(root) not in failing["traceback"]
 
 
 def test_bdd_without_acceptance_tests(sample_project: Build) -> None:
@@ -453,10 +469,12 @@ def test_mutation_counts_untested_code_as_surviving(sample_project: Build) -> No
     result = gates.check_mutation(ctx_for(root))
     assert not result.passed
     assert result.figures["surviving"] >= 1
-    survivors = [f for f in result.findings if "x_double" in f["mutant"]]
-    assert survivors
-    assert survivors[0]["status"] == "no tests"
-    assert "diff" in survivors[0]
+    (double,) = [f for f in result.findings if f.get("function") == "sample_pkg.core.double"]
+    assert double["tests_reaching_it"] == []
+    assert double["mutants"][0]["status"] == "no tests"
+    assert "return n * 2" in double["mutants"][0]["diff"]
+    assert double["mutants"][0]["line"] == 10
+    assert result.figures["report"].endswith("mutation-report.json")
 
 
 @needs_mutmut
@@ -470,8 +488,9 @@ def test_mutation_changed_scope_only_mutates_changed_files(sample_project: Build
     core.write_text(core.read_text() + "\n\ndef half(n: int) -> float:\n    return n / 2\n")
     result = gates.check_mutation(ctx_for(root, mutation_scope="changed", base=base))
     assert result.figures["files"] == ["src/sample_pkg/core.py"]
-    assert all(f["mutant"].startswith("sample_pkg.core.") for f in result.findings if "mutant" in f)
-    assert not any("triple" in f.get("mutant", "") for f in result.findings)
+    functions = [f["function"] for f in result.findings if "function" in f]
+    assert all(name.startswith("sample_pkg.core.") for name in functions)
+    assert "sample_pkg.other.triple" not in functions
 
 
 def test_proc_is_windows_flag_matches_platform() -> None:

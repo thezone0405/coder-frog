@@ -35,7 +35,6 @@ COMMAND_TIMEOUTS_S: dict[str, int] = {
 WSL_DISTRO = "Ubuntu"
 WSL_VENV = ".venvs/coder-frog"  # relative to the WSL user's home; see scripts/wsl_setup.sh
 WSL_LOCK_STAMP = ".poetry-lock.sha256"  # inside WSL_VENV
-MUTATION_DIFFS_MAX = 30  # survivors shown with their diff; the rest are listed by name
 
 # --- Where gate reports go ------------------------------------------------------
 

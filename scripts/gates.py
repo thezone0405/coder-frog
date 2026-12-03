@@ -26,14 +26,15 @@ import re
 import shlex
 import sys
 import xml.etree.ElementTree as ET
-from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import bdd_report
 import crap
 import harness_config as cfg
+import mutation_report
 import proc
 import workspace
 from harness_config import ProjectLayout
@@ -49,11 +50,7 @@ STAGE_CHECKS: dict[str, tuple[str, ...]] = {
 }
 
 # mutmut statuses (mutmut/stats.py) grouped by what they mean for the gate.
-KILLED = frozenset({"killed", "timeout", "caught by type check"})
-SURVIVED = frozenset({"survived", "no tests"})  # "no tests": no test even runs the code
-UNRESOLVED = frozenset({"suspicious", "segfault", "not checked", "check was interrupted by user"})
-IGNORED = frozenset({"skipped"})  # excluded by configuration
-MUTMUT_STATUSES = KILLED | SURVIVED | UNRESOLVED | IGNORED
+MUTMUT_STATUSES = mutation_report.STATUSES
 
 LineSink = Callable[[str], None]
 
@@ -706,12 +703,62 @@ def wsl_path(path: Path) -> str:
     return f"/mnt/{drive.lower()}{rest.replace(chr(92), '/')}"
 
 
-def _wsl_script() -> str:
+def _wsl_mutmut() -> str:
+    """`mutmut` inside WSL with a pinned, explicit environment (a shell fragment)."""
     venv = f"$HOME/{cfg.WSL_VENV}"
     return (
-        f'exec env -i HOME="$HOME" PATH="{venv}/bin:/usr/bin:/bin" PYTHONHASHSEED=0 '
-        f'PYTHONUTF8=1 TZ=UTC LC_ALL=C.UTF-8 LANG=C.UTF-8 NO_COLOR=1 "{venv}/bin/mutmut" "$@"'
+        f'env -i HOME="$HOME" PATH="{venv}/bin:/usr/bin:/bin" PYTHONHASHSEED=0 '
+        f'PYTHONUTF8=1 TZ=UTC LC_ALL=C.UTF-8 LANG=C.UTF-8 NO_COLOR=1 "{venv}/bin/mutmut"'
     )
+
+
+def _wsl_script() -> str:
+    return f'exec {_wsl_mutmut()} "$@"'
+
+
+SHOW_MARKER = "=====frog-dev mutant: "
+SHOW_BATCH = 200  # mutant names per call, well under Windows' command-line limit
+
+
+def _wsl_argv(ctx: Context, script: str, *args: str) -> list[str]:
+    return [
+        "wsl.exe",
+        "-d",
+        cfg.WSL_DISTRO,
+        "--cd",
+        wsl_path(ctx.layout.root),
+        "--exec",
+        "bash",
+        "-c",
+        script,
+        "mutmut",
+        *args,
+    ]
+
+
+def _show_all(
+    ctx: Context, prefix: list[str], names: list[str]
+) -> tuple[list[CommandRun], dict[str, str]]:
+    """`mutmut show` for every name: one call per batch in WSL, one per mutant natively."""
+    runs: list[CommandRun] = []
+    diffs: dict[str, str] = {}
+    if proc.IS_WINDOWS:
+        script = (
+            f'for n in "$@"; do printf "%s%s\\n" "{SHOW_MARKER}" "$n"; '
+            f'{_wsl_mutmut()} show "$n" 2>&1; done'
+        )
+        for start in range(0, len(names), SHOW_BATCH):
+            run = ctx.run(
+                _wsl_argv(ctx, script, *names[start : start + SHOW_BATCH]), "mutation-results"
+            )
+            runs.append(run)
+            diffs.update(mutation_report.split_shows(run.output, SHOW_MARKER))
+    else:
+        for name in names:
+            run = ctx.run([*prefix, "show", name], "mutation-results")
+            runs.append(run)
+            diffs[name] = run.output.strip()
+    return runs, {n: clip(d, 3000) for n, d in diffs.items()}
 
 
 def _mutmut_command(ctx: Context) -> tuple[list[str], list[CommandRun], str | None]:
@@ -734,19 +781,7 @@ def _mutmut_command(ctx: Context) -> tuple[list[str], list[CommandRun], str | No
                 "--exec bash scripts/wsl_setup.sh"
             ),
         )
-    prefix = [
-        "wsl.exe",
-        "-d",
-        cfg.WSL_DISTRO,
-        "--cd",
-        wsl_path(ctx.layout.root),
-        "--exec",
-        "bash",
-        "-c",
-        _wsl_script(),
-        "mutmut",
-    ]
-    return prefix, [check], None
+    return _wsl_argv(ctx, _wsl_script()), [check], None
 
 
 def _mutation_scope(ctx: Context) -> tuple[str, list[str], list[str]]:
@@ -796,19 +831,25 @@ def check_mutation(ctx: Context) -> CheckResult:
         for name, status in statuses.items()
         if not patterns or any(fnmatch.fnmatchcase(name, p) for p in patterns)
     }
-    counts = Counter(in_scope.values())
-    survivors = [n for n, s in in_scope.items() if s in SURVIVED]
-    unresolved = [n for n, s in in_scope.items() if s in UNRESOLVED]
-    killed = sum(counts[s] for s in KILLED)
+    survivors = [n for n, s in in_scope.items() if s in mutation_report.SURVIVED]
+    unresolved = [n for n, s in in_scope.items() if s in mutation_report.UNRESOLVED]
+    open_names = sorted(survivors + unresolved, key=mutation_report.natural_key)
+    show_runs, diffs = _show_all(ctx, prefix, open_names) if open_names else ([], {})
+    runs += show_runs
 
-    findings: list[dict[str, Any]] = []
-    for index, name in enumerate(survivors + unresolved):
-        finding: dict[str, Any] = {"mutant": name, "status": in_scope[name]}
-        if index < cfg.MUTATION_DIFFS_MAX:
-            show = ctx.run([*prefix, "show", name], "mutation-results")
-            runs.append(show)
-            finding["diff"] = clip(show.output, 3000)
-        findings.append(finding)
+    mutants_dir = layout.root / "mutants"
+    full = mutation_report.report(
+        in_scope,
+        scope=scope,
+        survivors_max=cfg.MUTATION_SURVIVORS_MAX,
+        locations=mutation_report.read_locations(mutants_dir),
+        tests_by_function=mutation_report.read_tests_by_function(mutants_dir),
+        diffs=diffs,
+    )
+    report_path = ctx.report("mutation-report.json")
+    report_path.write_text(json.dumps(full, indent=2, sort_keys=True), encoding="utf-8")
+    summary = full["summary"]
+    findings = mutation_report.findings(full)
 
     total = len(in_scope)
     ok = (
@@ -828,17 +869,22 @@ def check_mutation(ctx: Context) -> CheckResult:
     return CheckResult(
         "mutation",
         ok,
-        f"mutation (scope: {scope}): {total} mutants, {killed} killed, {len(survivors)} surviving "
-        f"(max {cfg.MUTATION_SURVIVORS_MAX}), {len(unresolved)} unresolved{note} -> {verdict(ok)}",
+        f"mutation (scope: {scope}): {total} mutants, {summary['killed']} killed, "
+        f"{len(survivors)} surviving (max {cfg.MUTATION_SURVIVORS_MAX}), "
+        f"{len(unresolved)} unresolved, score {summary['mutationScorePercent']:g}%{note} "
+        f"-> {verdict(ok)}",
         {
             "scope": scope,
             "files": files,
             "mutants": total,
-            "killed": killed,
+            "killed": summary["killed"],
             "surviving": len(survivors),
             "survivors_max": cfg.MUTATION_SURVIVORS_MAX,
             "unresolved": len(unresolved),
-            "by_status": dict(sorted(counts.items())),
+            "by_status": summary["byStatus"],
+            "mutation_score": summary["mutationScorePercent"],
+            "functions_with_open_mutants": summary["functionsWithOpenMutants"],
+            "report": _display_path(report_path, layout.root),
         },
         findings,
         runs,
@@ -847,59 +893,11 @@ def check_mutation(ctx: Context) -> CheckResult:
 
 # --- bdd -------------------------------------------------------------------------
 
-_SCENARIO = re.compile(r"^\s*(?:Scenario Outline|Scenario Template|Scenario|Example):\s*(.*?)\s*$")
 
-
-def expected_scenarios(feature_text: str) -> list[str]:
-    """Scenario names declared in a feature file (`Examples:` tables don't count)."""
-    return [m.group(1) for line in feature_text.splitlines() if (m := _SCENARIO.match(line))]
-
-
-@dataclass(frozen=True)
-class ScenarioResult:
-    status: str  # passed | failed | skipped | undefined | ...
-    step: str = ""
-    message: str = ""
-
-
-def _feature_key(uri: str, features_dir: str) -> str:
-    """Feature path relative to `features_dir`.
-
-    pytest-bdd writes the uri relative to the *parent* of bdd_features_base_dir
-    (`specs/features/x.feature` is reported as `features/x.feature`); the full
-    form is accepted too.
-    """
-    uri = crap.normalize_path(uri)
-    full = features_dir.rstrip("/")
-    for prefix in (full + "/", full.rsplit("/", 1)[-1] + "/"):
-        if uri.startswith(prefix):
-            return uri[len(prefix) :]
-    return uri
-
-
-def parse_cucumber(report_text: str, features_dir: str) -> dict[tuple[str, str], ScenarioResult]:
-    """{(feature path relative to features_dir, scenario name): result}."""
-    results: dict[tuple[str, str], ScenarioResult] = {}
-    for feature in json.loads(report_text):
-        key = _feature_key(feature.get("uri", ""), features_dir)
-        for element in feature.get("elements", []):
-            if element.get("type", "scenario") != "scenario":
-                continue
-            status, step, message = "passed", "", ""
-            for st in element.get("steps", []):
-                result = st.get("result") or {}
-                step_status = result.get("status", "undefined")
-                if step_status != "passed":
-                    status = step_status
-                    step = f"{st.get('keyword', '').strip()} {st.get('name', '')}".strip()
-                    message = clip(result.get("error_message", ""))
-                    break
-            name = element.get("name", "")
-            previous = results.get((key, name))
-            # Outline examples share a name: any failing example fails the scenario.
-            if previous is None or previous.status == "passed":
-                results[(key, name)] = ScenarioResult(status, step, message)
-    return dict(sorted(results.items()))
+def _bdd_paths(layout: ProjectLayout) -> bdd_report.Paths:
+    """Repo-relative paths in tracebacks; the interpreter's folders shown as placeholders."""
+    hidden = [(str(Path(sys.prefix)), "<venv>"), (str(Path(sys.base_prefix)), "<python>")]
+    return bdd_report.Paths(layout.root, tuple(sorted(hidden, key=lambda h: -len(h[0]))))
 
 
 def check_bdd(ctx: Context) -> CheckResult:
@@ -913,24 +911,41 @@ def check_bdd(ctx: Context) -> CheckResult:
             f"bdd: no .feature files in {layout.features_dir} -> FAIL",
             {"scenarios": 0},
         )
-    expected: list[tuple[str, str]] = []
+    expected: list[tuple[str, str, int]] = []
     for path in features:
         key = path.relative_to(features_root).as_posix()
-        expected += [(key, name) for name in expected_scenarios(path.read_text("utf-8"))]
-    expected = sorted(set(expected))
+        seen: set[str] = set()
+        for name, line in bdd_report.expected_scenarios(path.read_text("utf-8")):
+            if name not in seen:  # a duplicated name is one scenario to pytest-bdd
+                seen.add(name)
+                expected.append((key, name, line))
+    expected.sort()
+    paths = _bdd_paths(layout)
 
     if not layout.path(layout.acceptance_dir).is_dir():
+        full = bdd_report.report(
+            expected, {}, [], features_dir=layout.features_dir, paths=paths, exit_code=None
+        )
+        report_path = ctx.report("bdd-report.json")
+        report_path.write_text(json.dumps(full, indent=2, sort_keys=True), encoding="utf-8")
         return CheckResult(
             "bdd",
             False,
             f"bdd: 0/{len(expected)} scenarios bound "
             f"({layout.acceptance_dir} doesn't exist yet) -> FAIL",
-            {"scenarios": len(expected), "passed": 0, "failing": 0, "unbound": len(expected)},
-            [{"feature": f, "scenario": s, "status": "not bound to a test"} for f, s in expected],
+            {
+                "scenarios": len(expected),
+                "passed": 0,
+                "failing": 0,
+                "unbound": len(expected),
+                "report": _display_path(report_path, layout.root),
+            },
+            bdd_report.findings(full),
         )
 
     junit_report = ctx.report("bdd.xml")
     cucumber_report = ctx.report("bdd-cucumber.json")
+    report_path = ctx.report("bdd-report.json")
     run = ctx.run(
         [
             sys.executable,
@@ -953,51 +968,47 @@ def check_bdd(ctx: Context) -> CheckResult:
             False,
             f"bdd: pytest wrote no report ({run.status()}) -> FAIL",
             {"exit_code": run.exit_code},
-            [{"tool": "pytest", "message": clip(run.output)}],
+            [{"tool": "pytest", "message": clip(paths.clean(run.output), 4000)}],
             [run],
         )
-    results = parse_cucumber(cucumber_report.read_text("utf-8"), layout.features_dir)
-    junit = parse_junit(junit_report.read_text("utf-8"))
-
-    wanted = set(expected)
-    failing = sorted(k for k in wanted & set(results) if results[k].status != "passed")
-    unbound = sorted(wanted - set(results))
-    passed = len(wanted & set(results)) - len(failing)
-    findings: list[dict[str, Any]] = [
-        {
-            "feature": f,
-            "scenario": s,
-            "status": results[(f, s)].status,
-            "step": results[(f, s)].step,
-            "message": results[(f, s)].message,
-        }
-        for f, s in failing
-    ]
-    findings += [{"feature": f, "scenario": s, "status": "not bound to a test"} for f, s in unbound]
-    findings += junit.problems  # e.g. collection errors cucumber can't show
+    full = bdd_report.report(
+        expected,
+        bdd_report.parse_cucumber(cucumber_report.read_text("utf-8"), layout.features_dir),
+        bdd_report.junit_cases(junit_report.read_text("utf-8")),
+        features_dir=layout.features_dir,
+        paths=paths,
+        exit_code=run.exit_code,
+    )
+    report_path.write_text(json.dumps(full, indent=2, sort_keys=True), encoding="utf-8")
+    summary = full["summary"]
     ok = (
         run.exit_code == 0
-        and passed >= 1
-        and not failing
-        and not unbound
-        and junit.failures == 0
-        and junit.errors == 0
+        and summary["passed"] >= 1
+        and summary["failing"] == 0
+        and summary["unbound"] == 0
+        and summary["otherProblems"] == 0
+        and summary["junitFailures"] == 0
+        and summary["junitErrors"] == 0
     )
+    other = f", {summary['otherProblems']} other problems" if summary["otherProblems"] else ""
     return CheckResult(
         "bdd",
         ok,
-        f"bdd: {passed}/{len(expected)} scenarios passed, {len(failing)} failing, "
-        f"{len(unbound)} not bound to a test -> {verdict(ok)}",
+        f"bdd: {summary['passed']}/{summary['scenarios']} scenarios passed, "
+        f"{summary['failing']} failing, {summary['unbound']} not bound to a test{other} "
+        f"-> {verdict(ok)}",
         {
-            "scenarios": len(expected),
-            "passed": passed,
-            "failing": len(failing),
-            "unbound": len(unbound),
-            "junit_failures": junit.failures,
-            "junit_errors": junit.errors,
+            "scenarios": summary["scenarios"],
+            "passed": summary["passed"],
+            "failing": summary["failing"],
+            "unbound": summary["unbound"],
+            "other_problems": summary["otherProblems"],
+            "junit_failures": summary["junitFailures"],
+            "junit_errors": summary["junitErrors"],
             "exit_code": run.exit_code,
+            "report": _display_path(report_path, layout.root),
         },
-        findings,
+        bdd_report.findings(full),
         [run],
     )
 
