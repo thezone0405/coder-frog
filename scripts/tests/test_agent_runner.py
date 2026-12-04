@@ -448,5 +448,7 @@ def test_real_agent_in_a_sandbox_copy(tmp_path: Path) -> None:
     stop_hooks = [
         e for e in events if e.get("subtype") == "hook_response" and e.get("hook_name") == "Stop"
     ]
+    (init,) = [e for e in events if e.get("subtype") == "init"]
+    assert not init.get("memory_paths")  # autoMemoryEnabled: false, no notes between agents
     assert stop_hooks  # it finished through the Stop hook...
     assert str(stop_hooks[-1]["exit_code"]) == "0"  # ...which passed once the test existed

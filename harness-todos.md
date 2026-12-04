@@ -71,12 +71,15 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [ ] Sign-in: agents use the existing Claude Code login (found through `USERPROFILE`). Passing `ANTHROPIC_API_KEY` instead isn't supported yet.
 - [ ] Optional cost cap per agent (`--max-budget-usd`), not set
 
-## D. Agent inputs
+## D. Agent inputs: `scripts/agent_input.py`, `scripts/prompts/`
 
-- [ ] Role prompts in `scripts/prompts/{coder,cleaner,hardener,qa}.md`
-- [ ] Input builders, facts only, in a fixed order: project `CLAUDE.md` first, then feature file(s), normalized tool results (pre-run or failed gate), relevant paths, allowed commands
-- [ ] Never include another agent's output. A rework Coder gets fresh failing BDD results.
-- [ ] Inputs serialized deterministically (sorted) and recorded before the agent runs
+- [x] Prompts: shared rules (`_rules.md`: the gate decides, the Stop hook, write scope, protected files, no gaming, report what can't be done) and one per role (`coder.md`, `cleaner.md`, `hardener.md`, `qa.md`)
+- [x] Fixed order: project rules (`CLAUDE.md`, verbatim) first, shared rules, role, task (stage, attempt n of limit, rework cycle, what the gate checks), feature file(s) for the Coder and QA, tool results, failing QA results on rework (Coder only), paths (write scope, protected, full reports), allowed commands
+- [x] Facts only: tool results must be `gates.CheckResult` objects, so an agent's output (`AgentRun`, final message, transcript) can't be passed in; command output stays in the records (only the command and its status go in)
+- [x] Size budget per role (`AGENT_INPUT_BUDGET_CHARS`) for the findings: shared fairly between failing checks, at least the worst finding of each, the rest counted with the path of the full report. Checks that pass appear as their summary only.
+- [x] Deterministic: the same facts give the same bytes; `to_json()` (sorted keys, file hashes, prompt hash) is what the harness records before the agent runs
+- [x] `CLAUDE.md` isn't loaded by Claude Code itself in this mode (checked live), so the harness's injected copy is the only one. Auto-memory is switched off (`"autoMemoryEnabled": false` in `.claude/harness.settings.json`, checked live): no notes passed between agents.
+- [x] Settings in `harness_config.py`: `ITERATION_LIMITS`, `QA_REWORK_CYCLES`, `PROJECT_RULES_PATHS`, `AGENT_INPUT_BUDGET_CHARS`
 
 ## E. Pipeline: `scripts/harness.py`
 

@@ -440,7 +440,7 @@ This section is about the internal harness only. It doesn't change the product: 
 
 ### 8.1 Layout
 
-- **`scripts/`** holds the harness: `harness.py` (pipeline), `policy.py` (write scopes, protected paths, allowed commands), `workspace.py` (snapshot, diff, restore, commit), `gates.py` (gate checks), `crap.py`, `mutation_report.py` and `bdd_report.py` (the detailed CRAP, mutation and BDD reports), `proc.py` (running commands), `agent_runner.py` (running one agent) and `harness_config.py` (thresholds, timeouts, layout). It uses only the standard library and is never shipped. It isn't part of the hexagonal layers (§4), and `src/coder_frog/` **MUST NOT** import from it.
+- **`scripts/`** holds the harness: `harness.py` (pipeline), `policy.py` (write scopes, protected paths, allowed commands), `workspace.py` (snapshot, diff, restore, commit), `gates.py` (gate checks), `crap.py`, `mutation_report.py` and `bdd_report.py` (the detailed CRAP, mutation and BDD reports), `proc.py` (running commands), `agent_runner.py` (running one agent), `agent_input.py` with `prompts/` (building each agent's input) and `harness_config.py` (thresholds, timeouts, layout). It uses only the standard library and is never shipped. It isn't part of the hexagonal layers (§4), and `src/coder_frog/` **MUST NOT** import from it.
 - **`specs/features/*.feature`** are coder-frog's own specifications, owned by humans. They're separate from `tests/fixtures/python_sample/features/`, which is test data.
 - **`tests/acceptance/`** holds the `pytest-bdd` step definitions that bind `specs/features/`.
 - **`.frog-dev/runs/<n>/`** holds the harness logs: `events.jsonl`, `run.log` and agent transcripts. `<n>` is a sequence number. The directory is gitignored.

@@ -61,6 +61,23 @@ AGENT_TIMEOUTS: dict[str, AgentTimeouts] = {
 # Claude Code's own Bash timeout is set this much below the tool-call limit, so a long
 # command ends with a timeout message to the agent before the harness has to kill it.
 BASH_TIMEOUT_MARGIN_S = 60
+# Iteration limits (D4): agent runs per stage, in total; a stage's count resets on rework.
+ITERATION_LIMITS: dict[str, int] = {"coder": 7, "cleaner": 5, "hardener": 5, "qa": 5}
+QA_REWORK_CYCLES = 2
+
+# --- Agent inputs (section D) -----------------------------------------------------
+
+# Read once per run and put first in every agent input (CLAUDE.md §2.6).
+PROJECT_RULES_PATHS = ("CLAUDE.md",)
+# Size of the tool-results part of an input, in characters. Findings past it are
+# counted and pointed to in the full report on disk, never silently dropped.
+AGENT_INPUT_BUDGET_CHARS: dict[str, int] = {
+    "coder": 60_000,
+    "cleaner": 60_000,
+    "hardener": 80_000,  # diffs take room
+    "qa": 60_000,
+}
+
 # The Stop hook runs the unit check; this must match "timeout" in .claude/harness.settings.json.
 STOP_HOOK_TIMEOUT_S = 11 * 60
 
