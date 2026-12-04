@@ -784,6 +784,12 @@ def _mutmut_command(ctx: Context) -> tuple[list[str], list[CommandRun], str | No
     return _wsl_argv(ctx, _wsl_script()), [check], None
 
 
+def mutation_environment_problem(ctx: Context) -> str | None:
+    """Why mutmut can't run here (e.g. the WSL virtualenv is out of date), or None."""
+    _, _, problem = _mutmut_command(ctx)
+    return problem
+
+
 def _mutation_scope(ctx: Context) -> tuple[str, list[str], list[str]]:
     """(scope description, mutant patterns to run, source files in scope)."""
     names = list(ctx.options.mutant_names)

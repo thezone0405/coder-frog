@@ -97,11 +97,15 @@ def dirty_paths(root: Path) -> list[str]:
     return sorted(set(paths))
 
 
-def _ignored_files(root: Path) -> dict[str, tuple[int, int]]:
+def _excluded(rel: str, exclude: tuple[str, ...]) -> bool:
+    return any(rel == e.rstrip("/") or rel.startswith(e.rstrip("/") + "/") for e in exclude)
+
+
+def _ignored_files(root: Path, exclude: tuple[str, ...] = ()) -> dict[str, tuple[int, int]]:
     out = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").stdout
     result: dict[str, tuple[int, int]] = {}
     for rel in sorted(p for p in out.split("\0") if p):
-        if policy.is_tool_cache(rel):
+        if policy.is_tool_cache(rel) or _excluded(rel, exclude):
             continue
         try:
             st = (root / rel).stat()
@@ -125,19 +129,20 @@ def _git_internals(root: Path) -> dict[str, str]:
     return result
 
 
-def snapshot(root: Path) -> Snapshot:
+def snapshot(root: Path, exclude: tuple[str, ...] = ()) -> Snapshot:
+    """`exclude`: ignored folders the harness itself writes to meanwhile (its run folder)."""
     return Snapshot(
         dirty={p: _read(root, p) for p in dirty_paths(root)},
-        ignored=_ignored_files(root),
+        ignored=_ignored_files(root, exclude),
         git_internals=_git_internals(root),
     )
 
 
-def changed_since(root: Path, before: Snapshot) -> Changes:
+def changed_since(root: Path, before: Snapshot, exclude: tuple[str, ...] = ()) -> Changes:
     files: set[str] = {p for p in dirty_paths(root) if p not in before.dirty}
     files |= {p for p, s in before.dirty.items() if _read(root, p).sha256 != s.sha256}
 
-    now_ignored = _ignored_files(root)
+    now_ignored = _ignored_files(root, exclude)
     ignored = {p for p, s in now_ignored.items() if before.ignored.get(p) != s}
     ignored |= set(before.ignored) - set(now_ignored)  # deleted
 
@@ -168,8 +173,12 @@ def restore(root: Path, paths: list[str], before: Snapshot) -> None:
             target.unlink(missing_ok=True)
 
 
-def purge_tool_caches(root: Path) -> None:
-    """Delete tool caches so every gate starts from the same state."""
+def purge_tool_caches(root: Path, keep: tuple[str, ...] = ()) -> None:
+    """Delete tool caches so every gate starts from the same state.
+
+    `keep`: cache folders to leave in place, e.g. `mutants/` between Hardener
+    attempts (it holds mutmut's incremental results).
+    """
     import shutil
 
     out = git(
@@ -178,7 +187,7 @@ def purge_tool_caches(root: Path) -> None:
     for rel in sorted((p for p in out.split("\0") if p), reverse=True):
         # `--directory` lists a whole ignored folder as "dir/": test a file inside it.
         probe = rel + "x" if rel.endswith("/") else rel
-        if not policy.is_tool_cache(probe):
+        if not policy.is_tool_cache(probe) or _excluded(rel.rstrip("/"), keep):
             continue
         target = root / rel
         if target.is_dir():

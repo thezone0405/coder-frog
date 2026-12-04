@@ -1,0 +1,699 @@
+"""The internal development harness: runs Coder -> Cleaner -> Hardener -> QA on this
+repository (CLAUDE.md §8; section E).
+
+    python scripts/harness.py --feature specs/features/validate.feature
+    python scripts/harness.py --stage coder,cleaner --no-commit
+    python scripts/harness.py --mutation-scope changed
+
+Every decision comes from `pipeline.next_step`, a pure function of tool facts.
+This module only carries the steps out: gates (gates.py), agents
+(agent_runner.py) with inputs built from facts (agent_input.py), the workspace
+checks and commits (workspace.py). Everything is shown live and recorded under
+`.frog-dev/runs/<n>/`: events.jsonl (every step and result, in order), run.log
+(what the console showed), each agent's input, prompt and transcript, and each
+gate's reports.
+
+Exit code: 0 done, 1 the run failed (needs human review), 2 refused to start.
+Standard library only.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import datetime as dt
+import json
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import agent_input
+import agent_runner
+import gates
+import harness_config as cfg
+import pipeline
+import policy
+import workspace
+from harness_config import ProjectLayout
+
+Printer = Callable[[str], None]
+
+
+class RefusedError(Exception):
+    """A precondition failed: the run doesn't start (exit 2)."""
+
+
+@dataclass(frozen=True)
+class RunOptions:
+    stages: tuple[str, ...] = pipeline.STAGES
+    features: tuple[str, ...] | None = None  # None: every feature under the features folder
+    commit: bool = True
+    mutation_scope: str = "full"
+    quiet: bool = False  # don't stream command output to the console (the logs stay complete)
+    layout: ProjectLayout = field(default_factory=ProjectLayout)
+    claude: tuple[str, ...] | None = None  # the agent command; None: Claude Code on PATH
+    limits: pipeline.Limits = field(
+        default_factory=lambda: pipeline.Limits(cfg.ITERATION_LIMITS, cfg.QA_REWORK_CYCLES)
+    )
+
+
+# --- Recording -------------------------------------------------------------------
+
+
+class Recorder:
+    """events.jsonl (source of truth) and run.log (what the console shows).
+
+    Every event gets a sequence number; the wall-clock time is kept for people
+    to read and is never used for a decision.
+    """
+
+    def __init__(self, run_dir: Path, printer: Printer) -> None:
+        self.run_dir = run_dir
+        self.seq = 0
+        self._print = printer
+        self._events = (run_dir / "events.jsonl").open("a", encoding="utf-8")
+        self._log = (run_dir / "run.log").open("a", encoding="utf-8")
+
+    def show(self, text: str) -> None:
+        self._print(text)
+        self._log.write(text + "\n")
+        self._log.flush()
+
+    def event(self, event_type: str, message: str, **data: Any) -> None:
+        self.seq += 1
+        record = {
+            "seq": self.seq,
+            "type": event_type,
+            "message": message,
+            **data,
+            "at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        }
+        self._events.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+        self._events.flush()
+        self.show(message)
+
+    def close(self) -> None:
+        self._events.close()
+        self._log.close()
+
+
+def step_record(step: pipeline.Step | pipeline.Result) -> dict[str, Any]:
+    return {"kind": type(step).__name__, **dataclasses.asdict(step)}
+
+
+# --- Read-only files (§2.3, §2.6) ---------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ReadOnlyFiles:
+    """Every .feature file and every CLAUDE.md, with their bytes, to detect and undo
+    any change an agent makes to them."""
+
+    files: dict[str, bytes]
+
+    @staticmethod
+    def listing(root: Path) -> list[str]:
+        out = workspace.git(root, "ls-files", "-z", "-co", "--exclude-standard").stdout
+        return sorted(
+            p
+            for p in out.split("\0")
+            if p
+            and (p.endswith(".feature") or p.split("/")[-1] == "CLAUDE.md")
+            and (root / p).is_file()
+        )
+
+    @classmethod
+    def capture(cls, root: Path) -> ReadOnlyFiles:
+        return cls({p: (root / p).read_bytes() for p in cls.listing(root)})
+
+    def changed(self, root: Path) -> list[str]:
+        now = set(self.listing(root))
+        changed = {p for p in now if p not in self.files}  # added
+        changed |= {p for p in self.files if p not in now}  # deleted
+        changed |= {p for p in self.files if p in now and (root / p).read_bytes() != self.files[p]}
+        return sorted(changed)
+
+    def restore(self, root: Path, paths: Sequence[str]) -> None:
+        for rel in paths:
+            target = root / rel
+            if rel in self.files:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(self.files[rel])
+            else:
+                target.unlink(missing_ok=True)
+
+
+# --- Preconditions -----------------------------------------------------------------
+
+
+def current_branch(root: Path) -> str:
+    return workspace.git(root, "rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+
+
+def next_run_number(root: Path) -> int:
+    numbers = [0]
+    runs = root / cfg.RUNS_DIR
+    if runs.is_dir():
+        numbers += [int(p.name) for p in runs.iterdir() if p.name.isdigit()]
+    branches = workspace.git(
+        root, "branch", "--list", "--format=%(refname:short)", f"{cfg.RUN_BRANCH_PREFIX}*"
+    ).stdout.split()
+    numbers += [
+        int(b[len(cfg.RUN_BRANCH_PREFIX) :])
+        for b in branches
+        if b[len(cfg.RUN_BRANCH_PREFIX) :].isdigit()
+    ]
+    return max(numbers) + 1
+
+
+def check_preconditions(opts: RunOptions) -> list[str]:
+    """Uncommitted spec changes (to commit first); raises RefusedError for anything else."""
+    root = opts.layout.root
+    if workspace.git(root, "rev-parse", "--git-dir").returncode != 0:
+        raise RefusedError(f"{root} isn't a git repository")
+    branch = current_branch(root)
+    if branch in cfg.PROTECTED_BRANCHES or branch == "HEAD":
+        raise RefusedError(
+            f"refusing to run on {branch!r} (D1): switch to a working branch first; "
+            f"the run then commits on its own {cfg.RUN_BRANCH_PREFIX}<n> branch"
+        )
+    specs = opts.layout.features_dir.rstrip("/") + "/"
+    dirty = workspace.dirty_paths(root)
+    outside = [p for p in dirty if not p.startswith(specs)]
+    if outside:
+        raise RefusedError(
+            f"refusing to start with uncommitted changes outside {specs} (D2): {', '.join(outside)}"
+        )
+    if opts.features is not None:
+        missing = [f for f in opts.features if not opts.layout.path(f).is_file()]
+        if missing:
+            raise RefusedError(f"feature file(s) not found: {', '.join(missing)}")
+    elif not agent_input.load_features(opts.layout):
+        raise RefusedError(
+            f"no .feature files in {opts.layout.features_dir}: write a spec first, "
+            "the agents build what the features specify"
+        )
+    if opts.claude is None and agent_runner.find_claude() is None:
+        raise RefusedError("Claude Code (`claude`) isn't on PATH")
+    if "hardener" in opts.stages:
+        ctx = gates.Context(opts.layout, opts.layout.path(cfg.SCRATCH_REPORT_DIR))
+        if problem := gates.mutation_environment_problem(ctx):
+            raise RefusedError(f"the Hardener stage can't run mutation tests: {problem}")
+    return [p for p in dirty if p.startswith(specs)]
+
+
+# --- The run -------------------------------------------------------------------------
+
+
+@dataclass
+class StageRecord:
+    stage: str
+    status: str = "not run"  # passed | skipped | failed | not run
+    attempts: int = 0
+    gates: list[str] = field(default_factory=list)
+    commits: list[str] = field(default_factory=list)
+    files: list[str] = field(default_factory=list)
+
+
+def gate_facts(result: gates.GateResult) -> pipeline.GateFacts:
+    bdd = next((c for c in result.checks if c.name == "bdd"), None)
+    figures = bdd.figures if bdd is not None else {}
+    return pipeline.GateFacts(
+        passed=result.passed,
+        failed_checks=tuple(c.name for c in result.checks if not c.passed),
+        bdd_failing=int(figures.get("failing", 0)),
+        bdd_unbound=int(figures.get("unbound", 0)),
+        bdd_other=int(figures.get("other_problems", 0)),
+    )
+
+
+class Harness:
+    def __init__(self, opts: RunOptions, printer: Printer = print) -> None:
+        self.opts = opts
+        self.root = opts.layout.root
+        self.printer = printer
+        self.run_number = 0
+        self.run_rel = ""
+        self.base = ""
+        self.rules: tuple[agent_input.TextFile, ...] = ()
+        self.missing_rules: tuple[str, ...] = ()
+        self.features: tuple[agent_input.TextFile, ...] = ()
+        self.last_results: list[gates.CheckResult] = []
+        self.rework_results: list[gates.CheckResult] = []
+        self.stage_snapshot: workspace.Snapshot | None = None
+        self.attempt_snapshot: workspace.Snapshot | None = None
+        self.read_only: ReadOnlyFiles | None = None
+        self.records: dict[str, StageRecord] = {}
+        self.cost_usd = 0.0
+        self.rec: Recorder | None = None
+
+    @property
+    def r(self) -> Recorder:
+        assert self.rec is not None
+        return self.rec
+
+    # -- start ------------------------------------------------------------------------
+
+    def run(self) -> int:
+        try:
+            spec_changes = check_preconditions(self.opts)
+        except RefusedError as exc:
+            self.printer(f"frog-dev: {exc}")
+            return 2
+        self.run_number = next_run_number(self.root)
+        self.run_rel = f"{cfg.RUNS_DIR}/{self.run_number}"
+        run_dir = self.root / self.run_rel
+        run_dir.mkdir(parents=True, exist_ok=True)
+        self.rec = Recorder(run_dir, self.printer)
+        try:
+            return self._run(spec_changes)
+        finally:
+            self.r.close()
+
+    def _run(self, spec_changes: list[str]) -> int:
+        branch = f"{cfg.RUN_BRANCH_PREFIX}{self.run_number}"
+        switched = workspace.git(self.root, "switch", "-c", branch)
+        if switched.returncode != 0:
+            self.r.event("RunFailed", f"couldn't create branch {branch}: {switched.stderr.strip()}")
+            return 1
+        if spec_changes and self.opts.commit:
+            names = ", ".join(Path(p).name for p in spec_changes)
+            done = workspace.commit_paths(self.root, spec_changes, f"docs(spec): {names}")
+            self.r.event(
+                "SpecCommitted",
+                f"committed spec changes first: {', '.join(spec_changes)} "
+                f"({done.sha or done.output})",
+                files=spec_changes,
+                sha=done.sha,
+            )
+        self.base = workspace.git(self.root, "rev-parse", "HEAD").stdout.strip()
+        self.rules, self.missing_rules = agent_input.load_project_rules(self.root)
+        self.features = agent_input.load_features(self.opts.layout, self.opts.features)
+        self.records = {
+            s: StageRecord(s) for s in pipeline.start(self.opts.stages, self.opts.limits).stages
+        }
+        self.r.event(
+            "RunStarted",
+            f"run {self.run_number} on {branch} from {self.base[:12]}: "
+            f"stages {', '.join(self.records)}; mutation scope {self.opts.mutation_scope}; "
+            f"commits {'on' if self.opts.commit else 'off'}",
+            run=self.run_number,
+            branch=branch,
+            base=self.base,
+            stages=list(self.records),
+            features=[{"path": f.path, "sha256": f.sha256} for f in self.features],
+            project_rules=[{"path": r.path, "sha256": r.sha256} for r in self.rules],
+            limits={
+                "iterations": dict(self.opts.limits.iterations),
+                "rework_cycles": self.opts.limits.rework_cycles,
+            },
+            thresholds={
+                "crap_max": cfg.CRAP_MAX,
+                "coverage_min": cfg.COVERAGE_MIN_PERCENT,
+                "mutation_survivors_max": cfg.MUTATION_SURVIVORS_MAX,
+            },
+            mutation_scope=self.opts.mutation_scope,
+            model=cfg.AGENT_MODEL,
+            max_turns=cfg.MAX_TURNS,
+        )
+        for rules in self.rules:
+            self.r.event(
+                "ProjectRulesLoaded",
+                f"project rules: {rules.path} ({rules.sha256[:12]})",
+                path=rules.path,
+            )
+        for missing in self.missing_rules:
+            self.r.event("ProjectRulesMissing", f"project rules missing: {missing}", path=missing)
+        self.r.event(
+            "FeaturesFound",
+            "features: " + (", ".join(f.path for f in self.features) or "none"),
+            features=[f.path for f in self.features],
+        )
+        workspace.purge_tool_caches(self.root)  # mutants/ too: a run starts clean
+
+        state = pipeline.start(self.opts.stages, self.opts.limits)
+        while not isinstance(state.step, pipeline.Done | pipeline.Fail):
+            self.r.event("Step", f"-- {self._describe(state.step)}", step=step_record(state.step))
+            result = self._execute(state.step)
+            self.r.event(
+                "StepResult", f"   {self._describe_result(result)}", result=step_record(result)
+            )
+            state = pipeline.next_step(state, result)
+        return self._finish(state.step)
+
+    # -- steps --------------------------------------------------------------------------
+
+    def _execute(self, step: pipeline.Step) -> pipeline.Result:
+        match step:
+            case pipeline.PreRun(stage=stage):
+                return self._pre_run(stage)
+            case pipeline.Skip(stage=stage, reason=reason):
+                self.records[stage].status = "skipped"
+                self.r.event("StageSkipped", f"{stage}: skipped, {reason}", stage=stage)
+                return pipeline.SkipDone()
+            case pipeline.RunAgent():
+                return self._run_agent(step)
+            case pipeline.CheckWorkspace(stage=stage):
+                return self._check_workspace(stage)
+            case pipeline.Gate(stage=stage, attempt=attempt, after_violation=after):
+                return self._gate(stage, attempt, after)
+            case pipeline.Commit(stage=stage, rework_cycle=cycle):
+                return self._commit(stage, cycle)
+            case pipeline.Rework(cycle=cycle):
+                self.r.event(
+                    "ReworkStarted",
+                    f"rework {cycle}/{self.opts.limits.rework_cycles}: back to the Coder "
+                    "with the failing acceptance results",
+                    cycle=cycle,
+                )
+                for record in self.records.values():
+                    record.status = "not run"
+                return pipeline.ReworkStarted()
+        raise ValueError(f"no executor for {step}")
+
+    def _purge(self) -> None:
+        workspace.purge_tool_caches(self.root, keep=("mutants",))
+
+    def _run_gate(self, stage: str, kind: str) -> gates.GateResult:
+        self._purge()
+        report_dir = self.root / self.run_rel / "reports" / f"{self.r.seq + 1:04d}-{stage}-{kind}"
+        ctx = gates.Context(
+            layout=self.opts.layout,
+            report_dir=report_dir,
+            options=gates.Options(mutation_scope=self.opts.mutation_scope, base=self.base),
+            on_line=None if self.opts.quiet else (lambda line: self.printer(f"      {line}")),
+            on_event=lambda line: self.r.show(f"    {line}"),
+        )
+        result = gates.run_stage(stage, ctx)
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "gate.json").write_text(
+            json.dumps(result.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+        )
+        self.r.event(
+            "GateRun",
+            f"{stage} {kind}: {'PASS' if result.passed else 'FAIL'}",
+            stage=stage,
+            kind=kind,
+            passed=result.passed,
+            checks=[
+                {"name": c.name, "passed": c.passed, "summary": c.summary, "figures": c.figures}
+                for c in result.checks
+            ],
+            report_dir=report_dir.relative_to(self.root).as_posix(),
+        )
+        for check in result.checks:
+            self.r.show(f"    {check.summary}")
+        return result
+
+    def _pre_run(self, stage: str) -> pipeline.Result:
+        self.stage_snapshot = workspace.snapshot(self.root, exclude=(self.run_rel,))
+        result = self._run_gate(stage, "pre-run")
+        self.last_results = list(result.checks)
+        return pipeline.PreRunDone(gate_facts(result))
+
+    def _run_agent(self, step: pipeline.RunAgent) -> pipeline.Result:
+        stage = step.stage
+        record = self.records[stage]
+        record.attempts += 1
+        rework = self.rework_results if stage == "coder" and step.rework_cycle else []
+        built = agent_input.build_input(
+            stage,
+            project_rules=self.rules,
+            missing_rules=self.missing_rules,
+            features=self.features,
+            results=self.last_results,
+            attempt=step.attempt,
+            rework_cycle=step.rework_cycle,
+            rework_results=rework,
+            attempt_limit=self.opts.limits.iterations[stage],
+            rework_limit=self.opts.limits.rework_cycles,
+        )
+        agent_dir = (
+            self.root / self.run_rel / "agents" / f"{stage}-r{step.rework_cycle}-a{step.attempt}"
+        )
+        agent_dir.mkdir(parents=True, exist_ok=True)
+        (agent_dir / "input.json").write_text(built.to_json(), encoding="utf-8")
+        self.r.event(
+            "AgentStarted",
+            f"{stage} {step.attempt}/{self.opts.limits.iterations[stage]}"
+            + (f" (rework {step.rework_cycle})" if step.rework_cycle else "")
+            + f": input {built.sha256()[:12]}, {len(built.render()):,} chars",
+            stage=stage,
+            attempt=step.attempt,
+            rework_cycle=step.rework_cycle,
+            input_sha256=built.sha256(),
+            input_file=(agent_dir / "input.json").relative_to(self.root).as_posix(),
+        )
+        self.read_only = ReadOnlyFiles.capture(self.root)
+        self.attempt_snapshot = workspace.snapshot(self.root, exclude=(self.run_rel,))
+        run = agent_runner.run_agent(
+            policy.ROLES[stage],
+            built.render(),
+            record_dir=agent_dir,
+            cwd=self.root,
+            claude=self.opts.claude,
+            on_event=lambda line: self.r.show(f"  | {line}"),
+        )
+        self.cost_usd += run.cost_usd or 0.0
+        self.r.event(
+            "AgentFinished",
+            f"{stage}: agent {run.status()}"
+            + (f"; said: {run.said.strip()[:300]}" if run.said.strip() else ""),
+            stage=stage,
+            outcome=run.outcome,
+            timeout_kind=run.timeout_kind,
+            num_turns=run.num_turns,
+            cost_usd=run.cost_usd,
+            said=run.said,  # recorded and shown; never decides anything, never passed on
+            claimed_edits=run.claimed_edits,
+        )
+        return pipeline.AgentDone(run.outcome)
+
+    def _check_workspace(self, stage: str) -> pipeline.Result:
+        assert self.read_only is not None
+        assert self.attempt_snapshot is not None
+        role = policy.ROLES[stage]
+        changes = workspace.changed_since(self.root, self.attempt_snapshot, exclude=(self.run_rel,))
+        problems: list[str] = []
+        if changes.tampered_unrecoverably:
+            detail = "changed and can't be restored: " + ", ".join(
+                changes.ignored + changes.git_internals
+            )
+            self.r.event(
+                "UnrecoverableChange",
+                f"{stage}: {detail}",
+                stage=stage,
+                ignored=changes.ignored,
+                git_internals=changes.git_internals,
+            )
+            return pipeline.WorkspaceChecked(clean=False, unrecoverable=True, detail=detail)
+
+        tampered = self.read_only.changed(self.root)
+        if tampered:
+            self.read_only.restore(self.root, tampered)
+            self.r.event(
+                "FeatureFileTampered",
+                f"{stage}: changed read-only file(s), restored: {', '.join(tampered)}",
+                stage=stage,
+                files=tampered,
+            )
+            problems.append("read-only files changed")
+        out_of_scope = [
+            p for p in changes.files if not policy.may_write(role, p) and p not in tampered
+        ]
+        if out_of_scope:
+            workspace.restore(self.root, out_of_scope, self.attempt_snapshot)
+            self.r.event(
+                "OutOfScopeReverted",
+                f"{stage}: changed file(s) outside its scope, reverted: {', '.join(out_of_scope)}",
+                stage=stage,
+                files=out_of_scope,
+            )
+            problems.append("out-of-scope changes")
+        kept = [p for p in changes.files if p not in out_of_scope and p not in tampered]
+        self.r.event(
+            "FilesChanged",
+            f"{stage}: files changed (from the diff): {', '.join(kept) or 'none'}",
+            stage=stage,
+            files=kept,
+        )
+        return pipeline.WorkspaceChecked(clean=not problems, detail="; ".join(problems))
+
+    def _gate(self, stage: str, attempt: int, after_violation: bool) -> pipeline.Result:
+        result = self._run_gate(stage, f"gate-a{attempt}")
+        self.last_results = list(result.checks)
+        self.records[stage].gates.append(
+            f"attempt {attempt}: {'PASS' if result.passed else 'FAIL'}"
+            + (" (attempt void: it changed files it may not change)" if after_violation else "")
+        )
+        if stage == "qa" and not result.passed:
+            self.rework_results = list(result.checks)
+        return pipeline.GateDone(gate_facts(result))
+
+    def _commit(self, stage: str, cycle: int) -> pipeline.Result:
+        assert self.stage_snapshot is not None
+        record = self.records[stage]
+        record.status = "passed"
+        changes = workspace.changed_since(self.root, self.stage_snapshot, exclude=(self.run_rel,))
+        role = policy.ROLES[stage]
+        files = [p for p in changes.files if policy.may_write(role, p)]
+        record.files = files
+        if not files:
+            self.r.event(
+                "StageNotCommitted",
+                f"{stage}: passed, no files changed, nothing to commit",
+                stage=stage,
+            )
+            return pipeline.CommitDone()
+        if not self.opts.commit:
+            self.r.event(
+                "StageNotCommitted",
+                f"{stage}: passed; --no-commit, {len(files)} file(s) left uncommitted",
+                stage=stage,
+                files=files,
+            )
+            return pipeline.CommitDone()
+        message = self._commit_message(stage, cycle)
+        done = workspace.commit_paths(self.root, files, message)
+        if done.committed and done.sha:
+            record.commits.append(done.sha)
+            self.r.event(
+                "StageCommitted",
+                f"{stage}: committed {done.sha[:12]} ({len(files)} file(s))",
+                stage=stage,
+                sha=done.sha,
+                files=files,
+            )
+        else:
+            self.r.event(
+                "CommitFailed",
+                f"{stage}: commit failed, files left uncommitted: {done.output.strip()}",
+                stage=stage,
+                files=files,
+            )
+        return pipeline.CommitDone()
+
+    def _commit_message(self, stage: str, cycle: int) -> str:
+        names = ", ".join(Path(f.path).name for f in self.features) or "harness run"
+        subject = f"{cfg.COMMIT_TYPES[stage]}({stage}): {names}" + (
+            f" (rework {cycle})" if cycle else ""
+        )
+        body = [
+            f"frog-dev run {self.run_number}, {stage} stage, "
+            f"attempt {self.records[stage].attempts}."
+        ]
+        body += [f"- {c.summary}" for c in self.last_results]
+        return "\n".join([subject, "", *body, "", cfg.COMMIT_TRAILER.format(role=stage)])
+
+    # -- end --------------------------------------------------------------------------
+
+    def _finish(self, step: pipeline.Step) -> int:
+        if isinstance(step, pipeline.Fail):
+            if step.stage:
+                self.records[step.stage].status = "failed"
+            self.r.event(
+                "RunFailed",
+                f"RUN FAILED ({step.reason}): {step.detail}. "
+                "Changes are left uncommitted for review.",
+                reason=step.reason,
+                stage=step.stage,
+                detail=step.detail,
+            )
+        else:
+            self.r.event("RunDone", "RUN DONE: every stage passed or was skipped")
+        self.r.show("")
+        self.r.show(f"Summary of run {self.run_number} ({self.run_rel}):")
+        for record in self.records.values():
+            commits = ", ".join(c[:12] for c in record.commits) or "-"
+            self.r.show(
+                f"  {record.stage:<9} {record.status:<8} "
+                f"attempts {record.attempts}  commits {commits}"
+            )
+            for gate in record.gates:
+                self.r.show(f"            {gate}")
+        self.r.show(f"  agent cost: ${self.cost_usd:.2f}")
+        self.r.event(
+            "RunSummary",
+            "",
+            stages=[dataclasses.asdict(r) for r in self.records.values()],
+            cost_usd=round(self.cost_usd, 4),
+            status="failed" if isinstance(step, pipeline.Fail) else "done",
+        )
+        return 1 if isinstance(step, pipeline.Fail) else 0
+
+    # -- display ----------------------------------------------------------------------
+
+    def _describe(self, step: pipeline.Step) -> str:
+        match step:
+            case pipeline.PreRun(stage=stage):
+                return f"{stage}: pre-run"
+            case pipeline.RunAgent(stage=stage, attempt=attempt):
+                return f"{stage}: agent, attempt {attempt}/{self.opts.limits.iterations[stage]}"
+            case pipeline.CheckWorkspace(stage=stage):
+                return f"{stage}: check the workspace"
+            case pipeline.Gate(stage=stage, after_violation=after):
+                return f"{stage}: gate" + (
+                    " (for the facts; this attempt has failed)" if after else ""
+                )
+            case pipeline.Commit(stage=stage):
+                return f"{stage}: commit"
+            case pipeline.Skip(stage=stage):
+                return f"{stage}: skip"
+            case pipeline.Rework(cycle=cycle):
+                return f"rework {cycle}"
+        return type(step).__name__
+
+    @staticmethod
+    def _describe_result(result: pipeline.Result) -> str:
+        match result:
+            case pipeline.PreRunDone(gate=g) | pipeline.GateDone(gate=g):
+                return "passed" if g.passed else f"failed: {', '.join(g.failed_checks)}"
+            case pipeline.AgentDone(outcome=outcome):
+                return f"agent {outcome}"
+            case pipeline.WorkspaceChecked(clean=clean, detail=detail):
+                return "workspace clean" if clean else f"workspace: {detail}"
+        return "done"
+
+
+# --- Command line ------------------------------------------------------------------
+
+
+def parse_args(argv: Sequence[str] | None = None) -> RunOptions:
+    parser = argparse.ArgumentParser(prog="harness.py", description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--feature",
+        action="append",
+        dest="features",
+        help="feature file (repeatable); default: all",
+    )
+    parser.add_argument(
+        "--stage", help=f"comma-separated stages to run, from {','.join(pipeline.STAGES)}"
+    )
+    parser.add_argument("--no-commit", action="store_true", help="don't commit passed stages")
+    parser.add_argument("--mutation-scope", choices=["full", "changed"], default="full")
+    parser.add_argument(
+        "--quiet", action="store_true", help="don't stream command output (logs stay complete)"
+    )
+    args = parser.parse_args(argv)
+    stages = tuple(s.strip() for s in args.stage.split(",")) if args.stage else pipeline.STAGES
+    unknown = [s for s in stages if s not in pipeline.STAGES]
+    if unknown:
+        parser.error(f"unknown stage(s): {', '.join(unknown)}")
+    features = tuple(Path(f).as_posix() for f in args.features) if args.features else None
+    return RunOptions(
+        stages=stages,
+        features=features,
+        commit=not args.no_commit,
+        mutation_scope=args.mutation_scope,
+        quiet=args.quiet,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    return Harness(parse_args(argv), printer=lambda line: print(line, flush=True)).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

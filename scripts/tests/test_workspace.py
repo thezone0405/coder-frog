@@ -137,3 +137,38 @@ def test_purge_tool_caches_keeps_other_ignored_files(repo: Path) -> None:
     assert not (repo / "src" / "__pycache__").exists()
     assert not (repo / ".pytest_cache").exists()
     assert (repo / "env" / "lib.py").exists()
+
+
+def test_the_harness_run_folder_can_be_excluded(repo: Path) -> None:
+    (repo / ".gitignore").write_text("env/\n.frog-dev/\n")
+    workspace.git(repo, "commit", "-qam", "ignore runs")
+    run_dir = repo / ".frog-dev" / "runs" / "3"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text("one\n")
+    snap = workspace.snapshot(repo, exclude=(".frog-dev/runs/3",))
+
+    (run_dir / "events.jsonl").write_text("one\ntwo, written while the agent ran\n")
+    (run_dir / "transcript.jsonl").write_text("x\n")
+    assert workspace.changed_since(repo, snap, exclude=(".frog-dev/runs/3",)) == workspace.Changes()
+
+    other = repo / ".frog-dev" / "runs" / "2"
+    other.mkdir()
+    (other / "events.jsonl").write_text("an older run, changed\n")
+    changes = workspace.changed_since(repo, snap, exclude=(".frog-dev/runs/3",))
+    assert changes.ignored == [".frog-dev/runs/2/events.jsonl"]
+
+
+def test_purge_tool_caches_can_keep_mutants(repo: Path) -> None:
+    (repo / ".gitignore").write_text("env/\n.pytest_cache/\nmutants/\n")
+    workspace.git(repo, "commit", "-qam", "ignore mutants")
+    (repo / "mutants" / "src").mkdir(parents=True)
+    (repo / "mutants" / "mutmut-stats.json").write_text("{}")
+    (repo / ".pytest_cache").mkdir()
+    (repo / ".pytest_cache" / "v").write_text("x")
+
+    workspace.purge_tool_caches(repo, keep=("mutants",))
+    assert (repo / "mutants" / "mutmut-stats.json").exists()
+    assert not (repo / ".pytest_cache").exists()
+
+    workspace.purge_tool_caches(repo)
+    assert not (repo / "mutants").exists()

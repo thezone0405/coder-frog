@@ -16,10 +16,11 @@ Progress tracker for the dev-only harness described in `CLAUDE.md` §8. Tick ite
 | D1 | The harness refuses to run on `main`. Each run creates a `frog-dev/<n>` branch and commits there. |
 | D2 | The harness refuses to start with uncommitted changes outside `specs/`. Spec changes are committed first as `docs(spec): …`. |
 | D3 | Every role uses Sonnet. Max turns: Coder 30, Cleaner 25, Hardener 20, QA 20. |
-| D4 | Iteration limits: Coder 7, Cleaner 5, Hardener 5, QA 5, QA rework cycles 2. A limit counts agent runs in total; an agent failure, timeout or tamper attempt uses up one. Stage counters reset on each rework cycle. |
+| D4 | Iteration limits: Coder 7, Cleaner 5, Hardener 5, QA 5, QA rework cycles 5. A limit counts agent runs in total; an agent failure, timeout or tamper attempt uses up one. Stage counters reset on each rework cycle. |
 | D5 | Record everything, but no `replay` command for the internal harness. Replay is a product feature of `frog`. |
 | D6 | Timeouts detect a stuck agent, not a slow one: an idle timeout, a separate limit per tool call, and a generous overall limit. Full mutation runs are done by the harness, outside any agent. See "Timeouts" below. |
 | D7 | Mutation gate scope is set by `--mutation-scope full\|changed`, default `full` (the whole `src/coder_frog/` package). `changed` mutates only the source files changed since the run's base commit, the point where its `frog-dev/<n>` branch started. |
+| D8 | A failed QA gate is QA's to fix (QA retries, up to its limit) when QA's own work is at fault: lint fails, a scenario isn't bound to a test, or something fails outside any scenario (e.g. a collection error). Otherwise (bound scenarios fail, or unit tests fail) it's the product's behaviour: rework from the Coder (≤ 5 cycles). Without a Coder stage in the run, that ends the run. |
 
 ## A. Tool configuration (human-owned, protected)
 
@@ -81,21 +82,22 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [x] `CLAUDE.md` isn't loaded by Claude Code itself in this mode (checked live), so the harness's injected copy is the only one. Auto-memory is switched off (`"autoMemoryEnabled": false` in `.claude/harness.settings.json`, checked live): no notes passed between agents.
 - [x] Settings in `harness_config.py`: `ITERATION_LIMITS`, `QA_REWORK_CYCLES`, `PROJECT_RULES_PATHS`, `AGENT_INPUT_BUDGET_CHARS`
 
-## E. Pipeline: `scripts/harness.py`
+## E. Pipeline: `scripts/harness.py`, `scripts/pipeline.py`
 
-- [ ] Preconditions: not on `main` (D1), clean tree outside `specs/` (D2), WSL venv ready if the Hardener stage will run
-- [ ] Create the `frog-dev/<n>` branch, commit spec changes first
-- [ ] Stage loop: pre-run → skip check (Cleaner, Hardener) → agent → read-only and scope check → purge caches → gate → retry until the limit (D4)
-- [ ] QA gate failure → rework from the Coder (≤ 2 cycles), all later stages run again
-- [ ] Read-only check: hash `**/*.feature` and `CLAUDE.md` before and after every agent run; restore and fail the attempt on any change
-- [ ] Out-of-scope changes reverted (`workspace.restore`); unrecoverable changes (ignored files, `.git/hooks`) stop the run
-- [ ] One commit per passed stage (`workspace.commit_paths`); none for skipped, failed or limit-reached stages
-- [ ] Logs: `.frog-dev/runs/<n>/events.jsonl`, `run.log`, transcripts, reports; end-of-run summary
-- [ ] CLI: `--feature <path>`, `--stage a,b`, `--no-commit`, `--mutation-scope full|changed` (default `full`, D7)
-- [ ] Record the base commit at the start of the run (used by `--mutation-scope changed`)
-- [ ] Don't purge `mutants/` between Hardener attempts (it holds mutmut's incremental results); purge it only at the start of a run. `workspace.purge_tool_caches` needs a `keep` option for this.
-- [ ] The harness calls `gates.run_stage` / `gates.run_check` in-process with a per-run `report_dir` under `.frog-dev/runs/<n>/reports/`; agents' own gate runs go to `.frog-dev/scratch/`
-- [ ] Tests with a scripted fake agent in `scripts/tests/`
+- [x] Every decision in `pipeline.next_step(state, result)`: a pure function of tool facts (gate pass/fail and figures, the workspace check); no I/O, clock, randomness or agent output. Steps: PreRun, Skip, RunAgent, CheckWorkspace, Gate, Commit, Rework, Done, Fail. The same results always give the same steps (tested).
+- [x] The executor (`harness.py`) carries each step out and feeds the result back; it never decides
+- [x] Preconditions: a git repo, not on `main` or a detached HEAD (D1), no uncommitted changes outside `specs/` (D2), at least one `.feature` file (or the `--feature` files exist), Claude Code on PATH, the WSL venv matching `poetry.lock` if the Hardener runs. Refusal: exit 2, nothing created.
+- [x] Creates `frog-dev/<n>` (n = 1 + the highest run folder or branch number), commits spec changes first as `docs(spec): …`, records the base commit (used by `--mutation-scope changed`)
+- [x] Stage loop: pre-run → skip (Cleaner, Hardener, when the pre-run passes) → agent → workspace check → gate → commit, or a new agent up to the stage's limit (D4)
+- [x] QA failure routing (D8): QA retries for its own faults; behaviour failures rework from the Coder (≤ 5 cycles), counters reset, every later stage runs again; the Coder gets the failing QA results
+- [x] Read-only check: every `.feature` and `CLAUDE.md` (tracked or new) captured before each agent and compared after; changes, additions and deletions restored (`FeatureFileTampered`) and the attempt fails, even if its gate passes
+- [x] Out-of-scope changes reverted (`OutOfScopeReverted`); ignored files or git internals changed stop the run (`unrecoverable_tampering`). The run's own folder is excluded from the snapshot (`workspace.snapshot(exclude=…)`).
+- [x] One commit per passed stage with exactly the in-scope files changed since the stage started (from the diff), message `feat(coder): …` / `refactor(cleaner): …` / `test(hardener): …` / `test(qa): …` plus `(rework n)`, gate summaries and the trailer; none for skipped, failed or empty stages; `--no-commit` turns them off
+- [x] Logs in `.frog-dev/runs/<n>/`: `events.jsonl` (numbered events: every step and result, gate figures, agent outcomes, files changed, commits), `run.log` (what the console showed), `agents/<stage>-r<cycle>-a<attempt>/` (input.json, prompt.md, transcript, stderr, run.json), `reports/<seq>-<stage>-<kind>/` (every report plus gate.json); end-of-run summary
+- [x] CLI: `--feature` (repeatable), `--stage a,b`, `--no-commit`, `--mutation-scope full|changed`, `--quiet`. Exit 0 done, 1 failed, 2 refused.
+- [x] Tool caches purged before every gate, keeping `mutants/` (mutmut's incremental results) except at the start of a run (`purge_tool_caches(keep=…)`)
+- [x] Gates run in-process with a per-step report folder under the run
+- [x] Tests: the decision table (`test_pipeline.py`) and whole runs with a scripted fake agent on a throwaway project with real gates (`test_harness.py`): pass, retry with fresh facts (never the agent's words), tampering and out-of-scope changes undone, unrecoverable change, limit reached, Cleaner skipped, QA, `--no-commit`, refusals, spec commit, run numbering
 
 ## F. Inputs and setup
 
@@ -122,6 +124,9 @@ The goal is to stop a **stuck** agent without interrupting a **slow** one.
 - All limits live in one place in the harness and can be overridden per run.
 
 ## Open questions
+
+- [ ] Linux/macOS: WSL is used on Windows only; elsewhere mutmut runs natively (`gates._mutmut_command`), with `.venv/bin/python` and process-group kills. None of it has run on Linux yet (the CI item would cover it). Gap: the Hardener precondition (`gates.mutation_environment_problem`) only checks the WSL venv, so on Linux it doesn't confirm mutmut is installed.
+- [ ] Agent runtimes other than Claude Code (e.g. another vendor's agent): `agent_runner.py` and enforcement layers 1-2 (permission rules, the PreToolUse and Stop hooks) and the activity timeouts are Claude Code features; the pipeline, gates, inputs, workspace checks (layer 3), commits and logs are agent-agnostic. Supporting another runtime needs an agent-runner interface (`AgentRun` is already the shape), an equivalent for each guard (without a pre-execution hook, a sandbox such as a container, since the post-run diff can't undo commands' effects outside the repo), and prompt wording without the Stop hook. Other Claude models only need `AGENT_MODEL`.
 
 - [ ] Pylint for the Cleaner: dropped for now in favour of the detailed CRAP report. Revisit later as ruff's `PL` rules in the shared lint check.
 - [ ] README findings F1–F11: mark which ones the harness resolves (F1 partly, F2, F3, F5, F11)

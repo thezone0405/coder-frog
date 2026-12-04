@@ -326,6 +326,8 @@ def build_input(
     rework_cycle: int = 0,
     rework_results: Sequence[gates.CheckResult] = (),
     budget_chars: int | None = None,
+    attempt_limit: int | None = None,
+    rework_limit: int | None = None,
 ) -> AgentInput:
     """One agent's input. `results` are the pre-run's or the failed gate's checks;
     `rework_results` the failing QA gate's checks (Coder only, on rework)."""
@@ -337,9 +339,9 @@ def build_input(
     return AgentInput(
         role=role,
         attempt=attempt,
-        attempt_limit=cfg.ITERATION_LIMITS[role],
+        attempt_limit=attempt_limit or cfg.ITERATION_LIMITS[role],
         rework_cycle=rework_cycle,
-        rework_limit=cfg.QA_REWORK_CYCLES,
+        rework_limit=cfg.QA_REWORK_CYCLES if rework_limit is None else rework_limit,
         gate_checks=gates.STAGE_CHECKS[role],
         project_rules=project_rules,
         missing_rules=missing_rules,
