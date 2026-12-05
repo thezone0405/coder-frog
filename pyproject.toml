@@ -19,6 +19,121 @@ dependencies = [
 [tool.poetry]
 packages = [{ include = "coder_frog", from = "src" }]
 
+[tool.poetry.dependencies]
+# Locking range only (some dev tools cap at <4.0); `requires-python` above is what's published.
+python = ">=3.12,<4.0"
+
+# --- Tool configuration -------------------------------------------------------
+# These settings define what the gates check. Agents can't edit this file
+# (CLAUDE.md §8.2); change them deliberately, by hand.
+
+[tool.pytest.ini_options]
+# Harness tests (scripts/tests) run separately; the fixture project's tests are data.
+testpaths = ["tests"]
+norecursedirs = ["fixtures", ".*", "__pycache__"]
+# Import from src/ by relative path, so mutmut's copy (mutants/src) is the one tested.
+pythonpath = ["src"]
+addopts = ["--import-mode=importlib", "--strict-markers", "--strict-config"]
+xfail_strict = true
+bdd_features_base_dir = "specs/features"
+
+[tool.coverage.run]
+source = ["coder_frog"]
+branch = true
+relative_files = true
+
+[tool.coverage.report]
+skip_empty = true
+show_missing = true
+# Replaces coverage.py's defaults to drop "# pragma: no cover": the Cleaner gate
+# requires 100% and agents must not exclude code from it. Kept: `...` stub bodies
+# (Protocols, overloads) and `if TYPE_CHECKING:` blocks, which never run.
+exclude_lines = [
+    '^\s*(((async )?def .*?)?[\])]+(\s*->.*?)?:\s*)?\.\.\.\s*(#|$)',
+    '^\s*if (typing\.)?TYPE_CHECKING:',
+]
+partial_branches = []  # likewise drops "# pragma: no branch"
+
+[tool.mutmut]
+source_paths = ["src/coder_frog/"]
+# Unit-level suites only; acceptance and e2e tests are too slow per mutant.
+pytest_add_cli_args_test_selection = ["tests/unit/", "tests/contract/", "tests/replay/"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "scripts"]
+extend-exclude = ["tests/fixtures"]
+
+[tool.ruff.lint]
+select = [
+    "E", "W", "F",  # pycodestyle, pyflakes
+    "I",            # import order
+    "N",            # naming
+    "UP",           # modern syntax for the target version
+    "B",            # likely bugs
+    "BLE",          # blind except
+    "SIM", "C4", "PIE", "RET",  # simplifications
+    "PT",           # pytest style
+    "TID",          # tidy imports
+    "RUF",
+]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+files = ["src/coder_frog"]
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+
+[tool.importlinter]
+root_packages = ["coder_frog"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Hexagonal layers: dependencies point inward (CLAUDE.md 4.1)"
+type = "layers"
+layers = [
+    "coder_frog.bootstrap",
+    "coder_frog.adapters",
+    "coder_frog.application",
+    "coder_frog.ports",
+    "coder_frog.domain",
+]
+
+[[tool.importlinter.contracts]]
+name = "The core is synchronous (CLAUDE.md 3.1)"
+type = "forbidden"
+source_modules = ["coder_frog.domain", "coder_frog.application", "coder_frog.ports"]
+# pyee.asyncio and transitions.extensions.asyncio are covered by the next-but-one
+# contract, which forbids pyee and transitions in the core entirely.
+forbidden_modules = ["asyncio", "threading", "concurrent", "multiprocessing"]
+
+[[tool.importlinter.contracts]]
+name = "Nondeterminism goes through ports (CLAUDE.md 3.4)"
+type = "forbidden"
+source_modules = ["coder_frog.domain", "coder_frog.application", "coder_frog.ports"]
+forbidden_modules = ["subprocess", "random", "uuid", "secrets", "time", "socket", "urllib", "http"]
+
+[[tool.importlinter.contracts]]
+name = "The core uses no third-party library except pydantic (CLAUDE.md 4.1)"
+type = "forbidden"
+source_modules = ["coder_frog.domain", "coder_frog.application", "coder_frog.ports"]
+forbidden_modules = ["typer", "transitions", "pyee", "yaml", "gherkin"]
+
+[[tool.importlinter.contracts]]
+name = "Adapters don't import other adapters (CLAUDE.md 4.5)"
+type = "independence"
+modules = [
+    "coder_frog.adapters.driven.*",
+    "coder_frog.adapters.driving.*",
+    "coder_frog.adapters.observers.*",
+]
+
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"
@@ -29,5 +144,9 @@ dev = [
     "ruff (>=0.17.6,<0.18.0)",
     "mypy (>=2.4.1,<3.0.0)",
     "import-linter (>=2.17,<3.0)",
-    "types-pyyaml (>=6.0.12.20261122,<7.0.0.0)"
+    "types-pyyaml (>=6.0.12.20261122,<7.0.0.0)",
+    "pytest-bdd (>=9.0.1,<10.0.0)",
+    "pytest-cov (>=7.1.0,<8.0.0)",
+    "radon (>=6.0.1,<7.0.0)",
+    "mutmut (>=3.9.0,<4.0.0) ; sys_platform != \"win32\""
 ]

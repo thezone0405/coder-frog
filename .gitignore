@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+build/
+*.egg-info/
+
+# Tool caches and reports
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.import_linter_cache/
+.coverage
+.coverage.*
+coverage.xml
+coverage.json
+lcov.info
+*.lcov
+htmlcov/
+
+# mutmut working tree (runs in WSL, CLAUDE.md §8.5); .mutmut-cache is mutmut 2's
+mutants/
+.mutmut-cache
+
+# coder-frog run data (§4.4) and internal-harness runs (§8.1)
+.frog/
+.frog-dev/
+
+# Personal Claude Code settings (never loaded by harness agents)
+.claude/settings.local.json
+
+# Secrets (e.g. an ANTHROPIC_API_KEY); never committed
+.env
+.env.*
+!.env.example
+
+# Editors and operating systems
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,312 @@
+"""What each internal-harness agent may change and run (CLAUDE.md §8.2, §8.3).
+
+The single source of truth for write scopes, protected paths and allowed
+commands. Used by the guard hook (.claude/hooks/guard_paths.py), by
+workspace.py's post-run diff and by the harness when it builds an agent's
+permission rules. Standard library only.
+
+Paths are repo-relative with forward slashes, as git prints them.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shlex
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+IS_WINDOWS = os.name == "nt"
+
+# The dev virtualenv's interpreter, as agents type it in Bash.
+VENV_PYTHON = ".venv/Scripts/python.exe" if IS_WINDOWS else ".venv/bin/python"
+
+# No agent may change these, even when a write scope would match them.
+PROTECTED: tuple[str, ...] = (
+    # Specifications and project rules (§2.3, §2.6)
+    "**/*.feature",
+    "specs/**",
+    "**/CLAUDE.md",
+    "README.md",
+    "LICENSE",
+    # Packaging and tool configuration: what defines the gates
+    "pyproject.toml",
+    "poetry.lock",
+    ".importlinter",
+    "setup.cfg",
+    "tox.ini",
+    "pytest.ini",
+    "mypy.ini",
+    ".mypy.ini",
+    "ruff.toml",
+    ".ruff.toml",
+    ".coveragerc",
+    ".gitignore",
+    ".gitattributes",
+    # The harness itself and its settings
+    "scripts/**",
+    ".claude/**",
+    ".github/**",
+    # Repository internals, environment and run data
+    ".git/**",
+    ".venv/**",
+    "**/.frog/**",
+    ".frog-dev/**",
+    "tests/fixtures/**",
+    # Files Python runs automatically at interpreter start-up
+    "**/sitecustomize.py",
+    "**/usercustomize.py",
+    "**/*.pth",
+)
+
+# Files tools create while agents run tests. Tolerated by the post-run diff;
+# the harness deletes them before every gate.
+TOOL_CACHES: tuple[str, ...] = (
+    "**/__pycache__/**",
+    ".pytest_cache/**",
+    ".mypy_cache/**",
+    ".ruff_cache/**",
+    ".import_linter_cache/**",
+    ".coverage",
+    ".coverage.*",
+    "coverage.json",
+    "coverage.xml",
+    "htmlcov/**",
+    "mutants/**",
+    # Reports from gates an agent runs itself (harness_config.SCRATCH_REPORT_DIR)
+    ".frog-dev/scratch/**",
+)
+
+
+@dataclass(frozen=True)
+class Command:
+    """A shell command an agent may run, exactly as written."""
+
+    text: str
+    # True: extra arguments may follow (checked by `_safe_extra_args`).
+    takes_args: bool = False
+    purpose: str = ""
+
+    @property
+    def tokens(self) -> tuple[str, ...]:
+        return tuple(shlex.split(self.text))
+
+
+@dataclass(frozen=True)
+class Role:
+    name: str
+    write_scope: tuple[str, ...]
+    commands: tuple[Command, ...]
+
+
+def _gate(stage: str, purpose: str, takes_args: bool = False) -> Command:
+    return Command(f"{VENV_PYTHON} scripts/gates.py {stage}", takes_args, purpose)
+
+
+_PYTEST = Command(
+    f"{VENV_PYTHON} -m pytest",
+    takes_args=True,
+    purpose="run pytest (all tests, or the given test files / node ids)",
+)
+_UNIT = _gate("unit", "the unit-test check every gate includes")
+
+_TESTS = ("tests/unit/**", "tests/contract/**", "tests/replay/**", "tests/fakes/**")
+
+
+def _ruff_format(*folders: str) -> Command:
+    """Format exactly the role's own folders. No arguments, so it can't touch anything else."""
+    return Command(
+        f"{VENV_PYTHON} -m ruff format {' '.join(folders)}",
+        False,
+        "format your code (folders that don't exist yet are reported and skipped)",
+    )
+
+
+ROLES: dict[str, Role] = {
+    "coder": Role(
+        "coder",
+        write_scope=("src/coder_frog/**", *_TESTS),
+        commands=(
+            _PYTEST,
+            _UNIT,
+            _ruff_format("src/coder_frog", *(t.removesuffix("/**") for t in _TESTS)),
+            _gate("coder", "the exact gate for your stage"),
+        ),
+    ),
+    "cleaner": Role(
+        "cleaner",
+        write_scope=("src/coder_frog/**", "tests/unit/**"),
+        commands=(
+            _PYTEST,
+            _UNIT,
+            _ruff_format("src/coder_frog", "tests/unit"),
+            _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
+            _gate("crap", "coverage + complexity → CRAP report"),
+            _gate("coverage", "line + branch coverage of the package; 100% required"),
+            _gate("cleaner", "the exact gate for your stage"),
+        ),
+    ),
+    "hardener": Role(
+        "hardener",
+        write_scope=_TESTS,
+        commands=(
+            _PYTEST,
+            _UNIT,
+            _ruff_format(*(t.removesuffix("/**") for t in _TESTS)),
+            _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
+            _gate("mutation", "mutmut in WSL (all, or the given mutant names)", True),
+            _gate("hardener", "the exact gate for your stage"),
+        ),
+    ),
+    "qa": Role(
+        "qa",
+        write_scope=("tests/acceptance/**", "tests/e2e/**"),
+        commands=(
+            _PYTEST,
+            _UNIT,
+            _ruff_format("tests/acceptance", "tests/e2e"),
+            _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
+            _gate("bdd", "pytest-bdd acceptance suite for all of specs/features/"),
+            _gate("qa", "the exact gate for your stage"),
+        ),
+    ),
+}
+
+
+# --- Glob matching -----------------------------------------------------------
+
+
+@cache
+def glob_to_regex(glob: str) -> re.Pattern[str]:
+    """`**/` matches zero or more directories, `**` anything, `*` within one segment."""
+    out: list[str] = []
+    i = 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif glob[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        else:
+            out.append(re.escape(glob[i]))
+            i += 1
+    # Windows file names are case-insensitive: `FOO.FEATURE` is a feature file.
+    return re.compile("^" + "".join(out) + "$", re.IGNORECASE if IS_WINDOWS else 0)
+
+
+def matches_any(path: str, globs: tuple[str, ...]) -> bool:
+    return any(glob_to_regex(g).match(path) for g in globs)
+
+
+def is_protected(path: str) -> bool:
+    return matches_any(path, PROTECTED)
+
+
+def is_tool_cache(path: str) -> bool:
+    return matches_any(path, TOOL_CACHES)
+
+
+def may_write(role: Role, path: str) -> bool:
+    """True if `role` may create, modify or delete the repo-relative `path`."""
+    return matches_any(path, role.write_scope) and not is_protected(path)
+
+
+# --- Path normalization ------------------------------------------------------
+
+_GIT_BASH_DRIVE = re.compile(r"^/([a-zA-Z])/(.*)$")
+
+
+def to_repo_relative(raw: str, cwd: str | None = None) -> str | None:
+    """Normalize a path from a tool call to repo-relative POSIX form.
+
+    Returns None when the path is outside the repository (or can't be resolved).
+    Resolves `..` and symlinks, accepts Git Bash drive paths (`/c/Users/...`)
+    on Windows, and compares case-insensitively there.
+    """
+    if not raw:
+        return None
+    if IS_WINDOWS and (m := _GIT_BASH_DRIVE.match(raw)):
+        raw = f"{m.group(1)}:/{m.group(2)}"
+    path = Path(raw)
+    if not path.is_absolute():
+        path = Path(cwd or REPO_ROOT) / path
+    try:
+        resolved = path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+    root = os.path.normcase(str(REPO_ROOT.resolve()))
+    target = os.path.normcase(str(resolved))
+    if target == root:
+        return None  # the repository root itself is never a writable file
+    if not target.startswith(root + os.sep):
+        return None
+    rel = str(resolved)[len(str(REPO_ROOT.resolve())) + 1 :]
+    return rel.replace(os.sep, "/")
+
+
+# --- Commands ------------------------------------------------------------------
+
+# Shell syntax that could chain, redirect or substitute commands.
+_SHELL_META = re.compile(r"[;&|<>$`\\\n\r'\"(){}*?!~#]")
+# `ǁ` (U+01C1) appears in mutmut's names for method mutants: `pkg.mod.xǁClassǁmethod__mutmut_1`.
+_SAFE_ARG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./:\[\]=,ǁ-]*$")
+_SAFE_FLAGS = frozenset({"-q", "-qq", "-v", "-vv", "-x", "-ra", "--lf", "--ff", "--no-header"})
+
+
+def _safe_extra_args(args: tuple[str, ...]) -> bool:
+    for arg in args:
+        if arg in _SAFE_FLAGS:
+            continue
+        if not _SAFE_ARG.match(arg) or ".." in arg:
+            return False
+    return True
+
+
+def allowed_command(role: Role, command: str) -> Command | None:
+    """The role's command that `command` is an allowed use of, or None."""
+    if _SHELL_META.search(command):
+        return None
+    try:
+        tokens = tuple(shlex.split(command))
+    except ValueError:
+        return None
+    for cmd in role.commands:
+        prefix = cmd.tokens
+        if tokens == prefix:
+            return cmd
+        if (
+            cmd.takes_args
+            and tokens[: len(prefix)] == prefix
+            and _safe_extra_args(tokens[len(prefix) :])
+        ):
+            return cmd
+    return None
+
+
+# --- Claude Code permission rules ---------------------------------------------
+
+
+def allowed_tool_rules(role: Role) -> list[str]:
+    """`--allowedTools` rules: read anywhere, edit in scope, run own commands.
+
+    `Edit(<glob>)` covers every file-editing tool, including Write.
+    """
+    rules = ["Read", "Glob", "Grep"]
+    rules += [f"Edit({glob})" for glob in role.write_scope]
+    for cmd in role.commands:
+        rules.append(f"Bash({cmd.text})")
+        if cmd.takes_args:
+            rules.append(f"Bash({cmd.text} *)")
+    return rules
+
+
+def deny_rules() -> list[str]:
+    """`permissions.deny` rules for .claude/harness.settings.json (deny wins)."""
+    return [f"Edit({glob})" for glob in PROTECTED]
