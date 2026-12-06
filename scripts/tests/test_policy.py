@@ -15,6 +15,7 @@ CODER, CLEANER, HARDENER, QA = (ROLES[r] for r in ("coder", "cleaner", "hardener
         "tests/fixtures/python_sample/features/a.feature",
         "src/coder_frog/sneaky.feature",
         "CLAUDE.md",
+        "scripts/CLAUDE.md",
         "tests/fixtures/python_sample/CLAUDE.md",
         "pyproject.toml",
         "scripts/gates.py",

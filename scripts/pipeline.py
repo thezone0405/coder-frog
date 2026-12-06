@@ -1,4 +1,4 @@
-"""The pipeline's decisions, as a pure function (CLAUDE.md §2.4, §8; section E).
+"""The pipeline's decisions, as a pure function (CLAUDE.md §2.4, scripts/CLAUDE.md; section E).
 
 `next_step(state, result)` says what happens next, given the state and the
 result of the step that just ran. It does no I/O, reads no clock, uses no

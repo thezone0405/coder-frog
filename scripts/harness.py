@@ -1,5 +1,5 @@
 """The internal development harness: runs Coder -> Cleaner -> Hardener -> QA on this
-repository (CLAUDE.md §8; section E).
+repository (scripts/CLAUDE.md; section E).
 
     python scripts/harness.py --feature specs/features/validate.feature
     python scripts/harness.py --stage coder,cleaner --no-commit

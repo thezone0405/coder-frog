@@ -1,6 +1,6 @@
 # Internal harness: to-dos
 
-Progress tracker for the dev-only harness described in `CLAUDE.md` §8. Tick items off as they land, with the commit.
+Progress tracker for the dev-only harness described in `scripts/CLAUDE.md`. Tick items off as they land, with the commit.
 
 ## Done
 
@@ -79,7 +79,7 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [x] Facts only: tool results must be `gates.CheckResult` objects, so an agent's output (`AgentRun`, final message, transcript) can't be passed in; command output stays in the records (only the command and its status go in)
 - [x] Size budget per role (`AGENT_INPUT_BUDGET_CHARS`) for the findings: shared fairly between failing checks, at least the worst finding of each, the rest counted with the path of the full report. Checks that pass appear as their summary only.
 - [x] Deterministic: the same facts give the same bytes; `to_json()` (sorted keys, file hashes, prompt hash) is what the harness records before the agent runs
-- [x] `CLAUDE.md` isn't loaded by Claude Code itself in this mode (checked live), so the harness's injected copy is the only one. Auto-memory is switched off (`"autoMemoryEnabled": false` in `.claude/harness.settings.json`, checked live): no notes passed between agents.
+- [x] Claude Code loads no `CLAUDE.md` itself, so the harness's injected copy is the only one. Corrected on 2026-12-06: an earlier note said this mode didn't load it, but a canary check on Claude Code 2.1.334 showed the root file loaded at start and `scripts/CLAUDE.md` loaded once a file under `scripts/` was read. Now `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` (`agent_runner.agent_env`) and `claudeMdExcludes: ["**/CLAUDE.md"]` (`.claude/harness.settings.json`) switch it off; each was verified alone with the same canaries, and an opt-in test (`test_real_agent_sees_no_claude_md_loaded_by_claude_code`) keeps checking it. Auto-memory is switched off (`"autoMemoryEnabled": false` in `.claude/harness.settings.json`, checked live): no notes passed between agents.
 - [x] Settings in `harness_config.py`: `ITERATION_LIMITS`, `QA_REWORK_CYCLES`, `PROJECT_RULES_PATHS`, `AGENT_INPUT_BUDGET_CHARS`
 
 ## E. Pipeline: `scripts/harness.py`, `scripts/pipeline.py`

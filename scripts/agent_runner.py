@@ -1,4 +1,4 @@
-"""Run one ephemeral Claude Code agent for the internal harness (CLAUDE.md §8.3, §8.6).
+"""Run one ephemeral Claude Code agent for the internal harness (scripts/CLAUDE.md §8.3, §8.6).
 
 Each call starts a fresh `claude -p` process for one role:
 
@@ -9,7 +9,8 @@ Each call starts a fresh `claude -p` process for one role:
 * the prompt goes in through stdin (no command-line length limit) and is saved
   before the agent starts;
 * the environment is explicit (proc.py's allow-list), plus `FROG_DEV_ROLE`,
-  `FROG_DEV_PYTHON` and the Bash tool timeouts for the role;
+  `FROG_DEV_PYTHON`, the Bash tool timeouts for the role and the switch that stops
+  Claude Code loading CLAUDE.md files itself (the harness's injected copy is the only one);
 * the stream-json output is read live: shown as short lines, saved in full;
 * three timeouts stop a stuck agent (D6): idle, one tool call or hook, overall.
 
@@ -109,6 +110,11 @@ def agent_env(role: policy.Role, timeouts: AgentTimeouts) -> dict[str, str]:
 
     `CLAUDECODE` (set inside a Claude Code session) is never passed on: it isn't
     in the allow-list.
+
+    `CLAUDE_CODE_DISABLE_CLAUDE_MDS`: left alone, Claude Code loads the root CLAUDE.md
+    at start (a second copy next to the harness's injected, recorded one) and any nested
+    CLAUDE.md when the agent reads a file under it (`scripts/CLAUDE.md` is for harness
+    maintainers, not agents). `claudeMdExcludes` in the settings file is the second layer.
     """
     bash_ms = str(int(max(timeouts.tool_call_s - cfg.BASH_TIMEOUT_MARGIN_S, 60) * 1000))
     return proc.command_env(
@@ -117,6 +123,7 @@ def agent_env(role: policy.Role, timeouts: AgentTimeouts) -> dict[str, str]:
             "FROG_DEV_PYTHON": venv_python(),
             "BASH_DEFAULT_TIMEOUT_MS": bash_ms,
             "BASH_MAX_TIMEOUT_MS": bash_ms,
+            "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
         }
     )
 

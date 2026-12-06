@@ -25,7 +25,7 @@ python = ">=3.12,<4.0"
 
 # --- Tool configuration -------------------------------------------------------
 # These settings define what the gates check. Agents can't edit this file
-# (CLAUDE.md §8.2); change them deliberately, by hand.
+# (scripts/CLAUDE.md §8.2); change them deliberately, by hand.
 
 [tool.pytest.ini_options]
 # Harness tests (scripts/tests) run separately; the fixture project's tests are data.

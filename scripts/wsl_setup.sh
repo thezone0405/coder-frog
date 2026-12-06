@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Provision the Linux virtualenv used for mutation testing (CLAUDE.md §8.5).
+# Provision the Linux virtualenv used for mutation testing (scripts/CLAUDE.md §8.5).
 #
 # mutmut needs os.fork, so on Windows it runs in WSL2 against this same
 # checkout. This script creates ~/.venvs/coder-frog with the same Python

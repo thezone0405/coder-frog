@@ -1,4 +1,4 @@
-"""Stop hook for internal-harness agents (CLAUDE.md §8.3, harness-todos.md C).
+"""Stop hook for internal-harness agents (scripts/CLAUDE.md §8.3, harness-todos.md C).
 
 An agent can't finish while the unit tests fail. When it tries to stop, this
 runs the same `unit` check as every gate. Exit 0 lets it stop; exit 2 blocks

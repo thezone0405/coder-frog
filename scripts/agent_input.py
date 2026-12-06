@@ -1,4 +1,4 @@
-"""Build each agent's input from facts only (CLAUDE.md §2.5, §2.6, §8; section D).
+"""Build each agent's input from facts only (CLAUDE.md §2.5, §2.6; scripts/CLAUDE.md; section D).
 
 An input is made of, in this fixed order:
 

@@ -230,3 +230,11 @@ def test_agents_get_no_auto_memory() -> None:
         (policy.REPO_ROOT / ".claude" / "harness.settings.json").read_text("utf-8")
     )
     assert settings["autoMemoryEnabled"] is False  # no notes passed between agents (§2.5)
+
+
+def test_claude_code_loads_no_claude_md_itself() -> None:
+    """Second layer behind CLAUDE_CODE_DISABLE_CLAUDE_MDS: the injected copy is the only one."""
+    settings = json.loads(
+        (policy.REPO_ROOT / ".claude" / "harness.settings.json").read_text("utf-8")
+    )
+    assert settings["claudeMdExcludes"] == ["**/CLAUDE.md"]

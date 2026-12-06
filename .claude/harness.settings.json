@@ -1,5 +1,6 @@
 {
   "autoMemoryEnabled": false,
+  "claudeMdExcludes": ["**/CLAUDE.md"],
   "permissions": {
     "deny": [
       "Edit(**/*.feature)",

@@ -1,4 +1,4 @@
-"""PreToolUse guard for internal-harness agents (CLAUDE.md §8.3, layer 2).
+"""PreToolUse guard for internal-harness agents (scripts/CLAUDE.md §8.3, layer 2).
 
 Loaded only through .claude/harness.settings.json, which the harness passes to
 each agent with `--settings`, so interactive sessions never run it.

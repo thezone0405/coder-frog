@@ -1,4 +1,4 @@
-"""The BDD report for the QA agent (CLAUDE.md §2.3, §8.2).
+"""The BDD report for the QA agent (CLAUDE.md §2.3, scripts/CLAUDE.md §8.2).
 
 Joins three sources into one record per scenario:
 

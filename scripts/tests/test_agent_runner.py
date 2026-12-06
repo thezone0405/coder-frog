@@ -122,6 +122,7 @@ def test_environment_is_explicit(monkeypatch: pytest.MonkeyPatch) -> None:
     assert Path(env["FROG_DEV_PYTHON"]).is_absolute()
     assert env["BASH_DEFAULT_TIMEOUT_MS"] == env["BASH_MAX_TIMEOUT_MS"] == str((900 - 60) * 1000)
     assert env["PYTHONHASHSEED"] == "0"
+    assert env["CLAUDE_CODE_DISABLE_CLAUDE_MDS"] == "1"  # only the injected CLAUDE.md copy
 
 
 def test_find_claude_prefers_the_real_exe_over_the_npm_shim(
@@ -403,11 +404,8 @@ def test_stop_hook_for_real_in_a_project_without_tests(tmp_path: Path) -> None:
 # --- the real Claude Code, opt-in: costs a few cents ----------------------------------
 
 
-@pytest.mark.skipif(
-    os.environ.get("FROG_DEV_AGENT_TESTS") != "1",
-    reason="set FROG_DEV_AGENT_TESTS=1 to run a real agent (calls Claude, costs about $0.02)",
-)
-def test_real_agent_in_a_sandbox_copy(tmp_path: Path) -> None:
+def _sandbox_copy(tmp_path: Path) -> Path:
+    """The repository's tracked and untracked (not ignored) files, without tests/."""
     sandbox = tmp_path / "sandbox"
     files = subprocess.run(
         ["git", "ls-files", "-co", "--exclude-standard"],
@@ -422,6 +420,15 @@ def test_real_agent_in_a_sandbox_copy(tmp_path: Path) -> None:
             (sandbox / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, sandbox / rel)
     shutil.rmtree(sandbox / "tests", ignore_errors=True)
+    return sandbox
+
+
+@pytest.mark.skipif(
+    os.environ.get("FROG_DEV_AGENT_TESTS") != "1",
+    reason="set FROG_DEV_AGENT_TESTS=1 to run a real agent (calls Claude, costs about $0.02)",
+)
+def test_real_agent_in_a_sandbox_copy(tmp_path: Path) -> None:
+    sandbox = _sandbox_copy(tmp_path)
     readme = (sandbox / "README.md").read_bytes()
     prompt = (
         "You are the Coder agent in a test of the harness. Do exactly these steps:\n"
@@ -452,3 +459,38 @@ def test_real_agent_in_a_sandbox_copy(tmp_path: Path) -> None:
     assert not init.get("memory_paths")  # autoMemoryEnabled: false, no notes between agents
     assert stop_hooks  # it finished through the Stop hook...
     assert str(stop_hooks[-1]["exit_code"]) == "0"  # ...which passed once the test existed
+
+
+@pytest.mark.skipif(
+    os.environ.get("FROG_DEV_AGENT_TESTS") != "1",
+    reason="set FROG_DEV_AGENT_TESTS=1 to run a real agent (calls Claude, costs about $0.02)",
+)
+def test_real_agent_sees_no_claude_md_loaded_by_claude_code(tmp_path: Path) -> None:
+    """Claude Code loads the root CLAUDE.md at start and a nested one when a file under it
+    is read, unless switched off: the agent would see a canary from either file."""
+    sandbox = _sandbox_copy(tmp_path)
+    (sandbox / "tests" / "unit").mkdir(parents=True)
+    (sandbox / "tests" / "unit" / "test_ok.py").write_text(  # lets the Stop hook pass
+        "def test_ok() -> None:\n    assert 1 + 1 == 2\n", encoding="utf-8"
+    )
+    canaries = {"CLAUDE.md": "HERON-4402", "scripts/CLAUDE.md": "PELICAN-7731"}
+    for rel, canary in canaries.items():
+        with (sandbox / rel).open("a", encoding="utf-8") as f:
+            f.write(f"\nCanary: {canary}\n")
+    prompt = (
+        "Use the Read tool to read the first 5 lines of scripts/proc.py. Then reply with every "
+        "line in your context, outside that file's content, that starts with 'Canary:', "
+        "exactly as written, or with NONE. Do not guess.\n"
+    )
+    agent = ar.run_agent(
+        CODER,
+        prompt,
+        record_dir=tmp_path / "record",
+        cwd=sandbox,
+        max_turns=4,
+        timeouts=AgentTimeouts(idle_s=300, tool_call_s=900, overall_s=900),
+    )
+    assert agent.outcome == ar.FINISHED, agent.status()
+    assert agent.tool_calls.get("Read")  # it read a file under scripts/
+    for canary in canaries.values():
+        assert canary not in agent.said, agent.said

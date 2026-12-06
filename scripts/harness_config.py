@@ -1,4 +1,4 @@
-"""Settings for the internal harness (CLAUDE.md §8.6, harness-todos.md decisions).
+"""Settings for the internal harness (scripts/CLAUDE.md §8.6, harness-todos.md decisions).
 
 One place for thresholds, timeouts and the layout of the project being built.
 Standard library only.
@@ -65,7 +65,7 @@ BASH_TIMEOUT_MARGIN_S = 60
 ITERATION_LIMITS: dict[str, int] = {"coder": 7, "cleaner": 5, "hardener": 5, "qa": 5}
 QA_REWORK_CYCLES = 5
 
-# --- Runs and commits (§8.4, D1, D2) ------------------------------------------------
+# --- Runs and commits (scripts/CLAUDE.md §8.4, D1, D2) ------------------------------
 
 PROTECTED_BRANCHES = ("main",)  # the harness refuses to run on these (D1)
 RUN_BRANCH_PREFIX = "frog-dev/"  # each run commits on frog-dev/<n>

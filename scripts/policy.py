@@ -1,4 +1,4 @@
-"""What each internal-harness agent may change and run (CLAUDE.md §8.2, §8.3).
+"""What each internal-harness agent may change and run (scripts/CLAUDE.md §8.2, §8.3).
 
 The single source of truth for write scopes, protected paths and allowed
 commands. Used by the guard hook (.claude/hooks/guard_paths.py), by

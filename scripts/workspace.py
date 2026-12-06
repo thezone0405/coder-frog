@@ -1,4 +1,4 @@
-"""Working-tree tracking for the internal harness (CLAUDE.md §8.3 layer 3, §8.4).
+"""Working-tree tracking for the internal harness (scripts/CLAUDE.md §8.3 layer 3, §8.4).
 
 Attributes file changes to the agent or stage that made them, so out-of-scope
 changes can be reverted and each stage's commit contains exactly its own work.

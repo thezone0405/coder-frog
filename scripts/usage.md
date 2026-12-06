@@ -1,6 +1,6 @@
 # Using the internal harness
 
-The internal harness builds coder-frog from its own Gherkin specs. It runs the four agents (Coder → Cleaner → Hardener → QA) on this repository and decides every step from tool results. Its rules are in `CLAUDE.md` §8, and the design decisions and remaining work are in `harness-todos.md`. This page covers how to set it up, run it, read what it did, and change its settings.
+The internal harness builds coder-frog from its own Gherkin specs. It runs the four agents (Coder → Cleaner → Hardener → QA) on this repository and decides every step from tool results. Its rules are in `scripts/CLAUDE.md`, and the design decisions and remaining work are in `harness-todos.md`. This page covers how to set it up, run it, read what it did, and change its settings.
 
 Commands below are for Windows PowerShell. On Linux or macOS, use `.venv/bin/python` in place of `.venv\Scripts\python.exe`.
 
@@ -173,7 +173,7 @@ The harness has no config file of its own: its settings are Python constants, so
 | File | What it holds |
 |---|---|
 | `scripts/policy.py` | Each role's write scope and allowed commands, the protected paths, and the tool caches the post-run check tolerates. |
-| `.claude/harness.settings.json` | Settings loaded only by harness agents (`--settings`): the deny rules (generated from `policy.py`; a test keeps them equal), the guard hook (PreToolUse), the Stop hook, and `autoMemoryEnabled: false`. Interactive Claude Code sessions don't load it. |
+| `.claude/harness.settings.json` | Settings loaded only by harness agents (`--settings`): the deny rules (generated from `policy.py`; a test keeps them equal), the guard hook (PreToolUse), the Stop hook, `autoMemoryEnabled: false` and `claudeMdExcludes` (with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the agent's environment, Claude Code loads no CLAUDE.md itself: the root one reaches the agent only through the harness's input, and `scripts/CLAUDE.md` never does). Interactive Claude Code sessions don't load it. |
 | `.claude/hooks/guard_paths.py`, `stop_gate.py` | The two hooks. Both block when in doubt. |
 | `scripts/prompts/` | `_rules.md` (rules every agent gets) and one file per role. |
 | `pyproject.toml` | What the gates measure: the ruff, mypy, import-linter, pytest, coverage and mutmut settings. Coverage exclusions are deliberately narrow (`# pragma: no cover` has no effect). |

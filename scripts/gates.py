@@ -1,4 +1,4 @@
-"""Gate checks for the internal harness (CLAUDE.md §2.4, §8.3 layer 4).
+"""Gate checks for the internal harness (CLAUDE.md §2.4, scripts/CLAUDE.md §8.3 layer 4).
 
 Each check runs real tools, reads their reports (not only exit codes) and
 returns the figures it decided on. The harness calls these functions to
