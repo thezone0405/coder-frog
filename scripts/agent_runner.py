@@ -24,6 +24,7 @@ from __future__ import annotations
 import contextlib
 import json
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -468,3 +469,68 @@ def run_agent(
     )
     show(f"agent {role.name}: {run.status()}")
     return run
+
+
+# --- After the run: did the agent read other agents' records? ------------------------
+
+_GREP_LINE = re.compile(r"^(.*?):\d+(?::|$)")  # `path:line:text` or `path:count`
+
+
+def _result_lines(content: Any) -> str:
+    """A tool result's text with its line breaks kept (one listed path per line)."""
+    if isinstance(content, list):
+        return "\n".join(str(b.get("text", "")) for b in content if isinstance(b, dict))
+    return str(content or "")
+
+
+def _listed_records(text: str, root: Path) -> list[str]:
+    """Run records named in a Glob or Grep result: one path per line, Grep's
+    `path:line:` prefix taken off."""
+    found: list[str] = []
+    for line in filter(None, (raw.strip() for raw in text.splitlines())):
+        match = _GREP_LINE.match(line)
+        rel = policy.to_repo_relative(match.group(1) if match else line, str(root), root)
+        if rel is not None and policy.is_run_record(rel):
+            found.append(rel)
+    return found
+
+
+def _tool_blocks(transcript: Path) -> list[tuple[str, dict[str, Any]]]:
+    """(event type, content block) for every block of every message, in order."""
+    blocks: list[tuple[str, dict[str, Any]]] = []
+    for line in transcript.read_text(encoding="utf-8").splitlines():
+        with contextlib.suppress(json.JSONDecodeError):
+            event = json.loads(line)
+            message = event.get("message") if isinstance(event, dict) else None
+            if isinstance(message, dict) and isinstance(message.get("content"), list):
+                kind = str(event.get("type"))
+                blocks += [(kind, b) for b in message["content"] if isinstance(b, dict)]
+    return blocks
+
+
+def run_record_reads(transcript: Path, root: Path) -> list[str]:
+    """The tool calls in an agent's transcript that reached other agents' records
+    (policy.RUN_RECORDS): `"<tool> <path>"` for each, in order.
+
+    A call counts when it aimed at them and wasn't blocked, whatever it returned
+    (fail closed: with every layer working, the guard hook blocks such a call), or
+    when it was a Glob or Grep whose result names one. Blocked calls (error
+    results) reached nothing. The transcript is the harness's own recording of the
+    stream, not the agent's report. Layer 3 behind the deny rules and the guard
+    hook (scripts/CLAUDE.md §8.3).
+    """
+    uses: dict[str, tuple[str, dict[str, Any]]] = {}
+    found: list[str] = []
+    for kind, block in _tool_blocks(transcript):
+        if kind == "assistant" and block.get("type") == "tool_use":
+            uses[str(block.get("id"))] = (str(block.get("name")), dict(block.get("input") or {}))
+            continue
+        if kind != "user" or block.get("type") != "tool_result" or block.get("is_error"):
+            continue
+        name, tool_input = uses.get(str(block.get("tool_use_id")), ("", {}))
+        target = policy.run_record_target(name, tool_input, str(root), root)
+        if target is None and name in ("Glob", "Grep"):
+            target = next(iter(_listed_records(_result_lines(block.get("content")), root)), None)
+        if target is not None:
+            found.append(f"{name} {target}")
+    return found

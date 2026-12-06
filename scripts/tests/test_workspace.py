@@ -52,6 +52,29 @@ def test_detects_modified_added_and_deleted(repo: Path) -> None:
     assert workspace.changed_since(repo, snap).files == ["src/a.py", "src/b.py", "src/new.py"]
 
 
+def test_changed_since_commit_lists_committed_and_uncommitted_work(repo: Path) -> None:
+    base = workspace.git(repo, "rev-parse", "HEAD").stdout.strip()
+    (repo / "src" / "c.py").write_text("c = 1\n")
+    workspace.git(repo, "add", "-A")
+    workspace.git(repo, "commit", "-q", "-m", "an earlier stage")
+    (repo / "src" / "a.py").write_text("a = 2\n")  # not committed
+    (repo / "src" / "b.py").unlink()
+    (repo / "src" / "new.py").write_text("new\n")  # untracked
+    (repo / "env" / "lib.py").write_text("ignored\n")
+    (repo / "other.txt").write_text("outside the folders\n")
+    assert workspace.changed_since_commit(repo, base, ("src",)) == [
+        ("src/a.py", "modified"),
+        ("src/b.py", "deleted"),
+        ("src/c.py", "added"),
+        ("src/new.py", "added"),
+    ]
+
+
+def test_changed_since_commit_needs_a_real_commit(repo: Path) -> None:
+    with pytest.raises(ValueError, match="git diff"):
+        workspace.changed_since_commit(repo, "0" * 40, ("src",))
+
+
 def test_already_dirty_file_counts_only_if_changed_again(repo: Path) -> None:
     (repo / "src" / "a.py").write_text("human edit\n")
     snap = workspace.snapshot(repo)

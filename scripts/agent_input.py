@@ -10,8 +10,9 @@ An input is made of, in this fixed order:
    the failing ones within a size budget (the rest counted and pointed to in the
    full report on disk);
 6. on rework, the failing acceptance results from the QA gate (Coder only);
-7. paths: write scope, protected paths, full reports;
-8. the commands the agent may run.
+7. on rework, the files changed so far in the run, from git (Coder only);
+8. paths: write scope, protected paths, full reports;
+9. the commands the agent may run.
 
 Only harness-owned facts go in. Tool results must be `gates.CheckResult`
 objects, so an agent's own output (an `AgentRun`, its final message or its
@@ -200,6 +201,7 @@ class AgentInput:
     budget_chars: int
     write_scope: tuple[str, ...] = field(default=())
     commands: tuple[tuple[str, str], ...] = field(default=())  # (command, purpose)
+    changed_files: tuple[tuple[str, str], ...] = field(default=())  # (path, status)
 
     def render(self) -> str:
         parts = [self._rules_section(), load_prompt("_rules"), load_prompt(self.role)]
@@ -216,6 +218,8 @@ class AgentInput:
                     self.budget_chars // 2,
                 )
             )
+        if self.changed_files:
+            parts.append(self._changed_files_section())
         parts.append(self._paths_section())
         parts.append(self._commands_section())
         return "\n\n".join(p.strip() for p in parts) + "\n"
@@ -263,6 +267,15 @@ class AgentInput:
         rendered = render_results(results, budget)
         return "\n\n".join([title, intro, *[r.text for r in rendered]])
 
+    def _changed_files_section(self) -> str:
+        lines = [
+            "## Files changed in this run so far",
+            "From git: every file under src/ and tests/ that differs from the commit the "
+            "run started from (committed by earlier stages, or not committed yet).",
+        ]
+        lines += [f"- {path} ({status})" for path, status in self.changed_files]
+        return "\n".join(lines)
+
     def _paths_section(self) -> str:
         reports = sorted(
             {
@@ -305,6 +318,7 @@ class AgentInput:
             "budget_chars": self.budget_chars,
             "write_scope": list(self.write_scope),
             "commands": [list(c) for c in self.commands],
+            "changed_files": [{"path": p, "status": s} for p, s in self.changed_files],
             "prompt_sha256": self.sha256(),
         }
 
@@ -325,16 +339,21 @@ def build_input(
     attempt: int,
     rework_cycle: int = 0,
     rework_results: Sequence[gates.CheckResult] = (),
+    changed_files: Sequence[tuple[str, str]] = (),
     budget_chars: int | None = None,
     attempt_limit: int | None = None,
     rework_limit: int | None = None,
 ) -> AgentInput:
     """One agent's input. `results` are the pre-run's or the failed gate's checks;
-    `rework_results` the failing QA gate's checks (Coder only, on rework)."""
+    `rework_results` the failing QA gate's checks and `changed_files` the (path,
+    status) of every file the run has changed so far, from git (both Coder only,
+    on rework)."""
     if role not in policy.ROLES:
         raise ValueError(f"unknown role {role!r}")
     if rework_results and role != "coder":
         raise ValueError("only the Coder gets the failing acceptance results on rework")
+    if changed_files and (role != "coder" or not rework_cycle):
+        raise ValueError("only the Coder gets the files changed so far, on rework")
     policy_role = policy.ROLES[role]
     return AgentInput(
         role=role,
@@ -353,4 +372,5 @@ def build_input(
         commands=tuple(
             (c.text + (" [args]" if c.takes_args else ""), c.purpose) for c in policy_role.commands
         ),
+        changed_files=tuple(sorted(changed_files)),
     )

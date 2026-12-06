@@ -74,12 +74,13 @@ Examples:
 
 **Guards around every agent:**
 - It can only edit its own folders and run its own listed commands. Anything else is refused as it happens, through Claude Code's permission rules and the guard hook.
+- It can't read other agents' records: their prompts, transcripts and final messages (`.frog-dev/runs/*/agents/`), `events.jsonl` or `run.log`. The gate reports in `.frog-dev/runs/<n>/reports/` stay readable.
 - It can't finish while the unit tests fail (the Stop hook).
-- After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. Either one fails the attempt. Changes to git-ignored files or git's own files can't be undone, so they stop the run.
+- After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. If its transcript shows it reached another agent's records, the whole attempt is discarded and all its changes reverted (`RunRecordsRead`). Each of these fails the attempt. Changes to git-ignored files or git's own files can't be undone, so they stop the run.
 
 **When QA fails (D8):**
 - QA retries itself when its own work is at fault: lint, an unbound scenario, or an error outside any scenario.
-- When bound scenarios or unit tests fail, that's the product's behaviour, so the run goes back to the Coder with the failing results (a *rework cycle*, at most 5), and every later stage runs again.
+- When bound scenarios or unit tests fail, that's the product's behaviour, so the run goes back to the Coder with the failing results (a *rework cycle*, at most 5), and every later stage runs again. The new Coder starts with a fresh context: the failing results and the list of files the run has changed so far (from git), never what QA said.
 
 **Write scopes** (`scripts/policy.py`):
 
@@ -172,8 +173,8 @@ The harness has no config file of its own: its settings are Python constants, so
 
 | File | What it holds |
 |---|---|
-| `scripts/policy.py` | Each role's write scope and allowed commands, the protected paths, and the tool caches the post-run check tolerates. |
-| `.claude/harness.settings.json` | Settings loaded only by harness agents (`--settings`): the deny rules (generated from `policy.py`; a test keeps them equal), the guard hook (PreToolUse), the Stop hook, `autoMemoryEnabled: false` and `claudeMdExcludes` (with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the agent's environment, Claude Code loads no CLAUDE.md itself: the root one reaches the agent only through the harness's input, and `scripts/CLAUDE.md` never does). Interactive Claude Code sessions don't load it. |
+| `scripts/policy.py` | Each role's write scope and allowed commands, the protected paths, the run records no agent may read (`RUN_RECORDS`), and the tool caches the post-run check tolerates. |
+| `.claude/harness.settings.json` | Settings loaded only by harness agents (`--settings`): the deny rules (`Edit(…)` for protected paths, `Read(…)` for run records; generated from `policy.py`, a test keeps them equal), the guard hook (PreToolUse), the Stop hook, `autoMemoryEnabled: false` and `claudeMdExcludes` (with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the agent's environment, Claude Code loads no CLAUDE.md itself: the root one reaches the agent only through the harness's input, and `scripts/CLAUDE.md` never does). Interactive Claude Code sessions don't load it. |
 | `.claude/hooks/guard_paths.py`, `stop_gate.py` | The two hooks. Both block when in doubt. |
 | `scripts/prompts/` | `_rules.md` (rules every agent gets) and one file per role. |
 | `pyproject.toml` | What the gates measure: the ruff, mypy, import-linter, pytest, coverage and mutmut settings. Coverage exclusions are deliberately narrow (`# pragma: no cover` has no effect). |

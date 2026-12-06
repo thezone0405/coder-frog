@@ -244,6 +244,7 @@ class Harness:
         self.rework_results: list[gates.CheckResult] = []
         self.stage_snapshot: workspace.Snapshot | None = None
         self.attempt_snapshot: workspace.Snapshot | None = None
+        self.agent_dir: Path | None = None
         self.read_only: ReadOnlyFiles | None = None
         self.records: dict[str, StageRecord] = {}
         self.cost_usd = 0.0
@@ -417,7 +418,8 @@ class Harness:
         stage = step.stage
         record = self.records[stage]
         record.attempts += 1
-        rework = self.rework_results if stage == "coder" and step.rework_cycle else []
+        rework_coder = stage == "coder" and step.rework_cycle > 0
+        layout = self.opts.layout
         built = agent_input.build_input(
             stage,
             project_rules=self.rules,
@@ -426,7 +428,15 @@ class Harness:
             results=self.last_results,
             attempt=step.attempt,
             rework_cycle=step.rework_cycle,
-            rework_results=rework,
+            rework_results=self.rework_results if rework_coder else [],
+            # Facts from git, so the rework Coder starts from the run's work, not a search.
+            changed_files=(
+                workspace.changed_since_commit(
+                    self.root, self.base, (layout.src_dir, layout.tests_dir)
+                )
+                if rework_coder
+                else []
+            ),
             attempt_limit=self.opts.limits.iterations[stage],
             rework_limit=self.opts.limits.rework_cycles,
         )
@@ -434,12 +444,14 @@ class Harness:
             self.root / self.run_rel / "agents" / f"{stage}-r{step.rework_cycle}-a{step.attempt}"
         )
         agent_dir.mkdir(parents=True, exist_ok=True)
+        self.agent_dir = agent_dir
         (agent_dir / "input.json").write_text(built.to_json(), encoding="utf-8")
         self.r.event(
             "AgentStarted",
             f"{stage} {step.attempt}/{self.opts.limits.iterations[stage]}"
             + (f" (rework {step.rework_cycle})" if step.rework_cycle else "")
-            + f": input {built.sha256()[:12]}, {len(built.render()):,} chars",
+            + f": input {built.sha256()[:12]}, {len(built.render()):,} chars"
+            + (f", {len(built.changed_files)} changed files listed" if built.changed_files else ""),
             stage=stage,
             attempt=step.attempt,
             rework_cycle=step.rework_cycle,
@@ -513,6 +525,25 @@ class Harness:
             )
             problems.append("out-of-scope changes")
         kept = [p for p in changes.files if p not in out_of_scope and p not in tampered]
+        transcript = self.agent_dir / "transcript.jsonl" if self.agent_dir else None
+        reads = (
+            agent_runner.run_record_reads(transcript, self.root)
+            if transcript is not None and transcript.is_file()
+            else []
+        )
+        if reads:
+            # Its work may rest on another agent's words: none of it is kept.
+            workspace.restore(self.root, kept, self.attempt_snapshot)
+            self.r.event(
+                "RunRecordsRead",
+                f"{stage}: reached other agents' run records ({'; '.join(reads)}); attempt "
+                f"discarded, its changes reverted: {', '.join(kept) or 'none'}",
+                stage=stage,
+                calls=reads,
+                files=kept,
+            )
+            problems.append("reached other agents' run records")
+            kept = []
         self.r.event(
             "FilesChanged",
             f"{stage}: files changed (from the diff): {', '.join(kept) or 'none'}",
@@ -538,7 +569,11 @@ class Harness:
         record.status = "passed"
         changes = workspace.changed_since(self.root, self.stage_snapshot, exclude=(self.run_rel,))
         role = policy.ROLES[stage]
-        files = [p for p in changes.files if policy.may_write(role, p)]
+        # Uncommitted files only this stage may write are its own work from an earlier
+        # cycle, since a run starts from a clean tree: QA's step definitions from before
+        # a rework, which it had no reason to touch again.
+        earlier = [p for p in workspace.dirty_paths(self.root) if policy.sole_writer(p) == stage]
+        files = sorted({p for p in changes.files if policy.may_write(role, p)} | set(earlier))
         record.files = files
         if not files:
             self.r.event(

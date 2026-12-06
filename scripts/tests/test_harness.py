@@ -126,10 +126,23 @@ def project(tmp_path: Path, git_env: None) -> Path:
     return make_project(tmp_path)
 
 
+def tool_call(name: str, tool_input: dict[str, Any], result: str) -> list[dict[str, Any]]:
+    """A tool call and its (successful) result, as the stream shows them."""
+    use = {"type": "tool_use", "id": "t1", "name": name, "input": tool_input}
+    res = {"type": "tool_result", "tool_use_id": "t1", "content": result}
+    return [
+        {"emit": {"type": "assistant", "message": {"content": [use]}}},
+        {"emit": {"type": "user", "message": {"content": [res]}}},
+    ]
+
+
 def agent(
-    *writes: tuple[str, str], said: str = "Done.", deletes: tuple[str, ...] = ()
+    *writes: tuple[str, str],
+    said: str = "Done.",
+    deletes: tuple[str, ...] = (),
+    calls: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    steps: list[dict[str, Any]] = [{"emit": INIT}]
+    steps: list[dict[str, Any]] = [{"emit": INIT}, *(calls or [])]
     steps += [{"write": [path, text]} for path, text in writes]
     steps += [{"delete": path} for path in deletes]
     steps.append(
@@ -286,6 +299,94 @@ def test_protected_and_out_of_scope_changes_are_undone(project: Path, run_harnes
     assert len(agents) == 2  # the first attempt counted as failed, even though its gate passed
     assert git_out(project, "show", "--name-only", "--format=", "HEAD").split() == [
         "tests/unit/test_core.py"
+    ]
+
+
+def test_an_attempt_that_read_another_agents_record_is_discarded(
+    project: Path, run_harness: Any
+) -> None:
+    record = ".frog-dev/runs/1/agents/qa-r0-a1/run.json"
+    runs = {
+        "coder": [
+            agent(
+                ("tests/unit/test_core.py", UNIT_TEST),
+                calls=tool_call("Read", {"file_path": record}, '{"said": "fix it like this"}'),
+            ),
+            agent(("tests/unit/test_core.py", UNIT_TEST)),
+        ]
+    }
+    code, lines = run_harness(project, runs)
+    assert code == 0, "\n".join(lines)
+    found = next(e for e in events(project) if e["type"] == "RunRecordsRead")
+    assert found["calls"] == [f"Read {record}"]
+    assert found["files"] == ["tests/unit/test_core.py"]  # reverted, though in scope
+    assert len([e for e in events(project) if e["type"] == "AgentStarted"]) == 2
+    changed = [e["files"] for e in events(project) if e["type"] == "FilesChanged"]
+    assert changed == [[], ["tests/unit/test_core.py"]]  # only the second attempt's work stays
+
+
+BUGGY_CORE = """def classify(n: int) -> str:
+    if n < 0:
+        return "negative"
+    return "positive"
+"""
+
+NO_ZERO_TEST = """from coder_frog.core import classify
+
+
+def test_negative() -> None:
+    assert classify(-1) == "negative"
+
+
+def test_positive() -> None:
+    assert classify(1) == "positive"
+"""
+
+
+def test_the_rework_coder_gets_the_files_changed_so_far_never_qas_words(
+    project: Path, run_harness: Any, tmp_path: Path
+) -> None:
+    fixed_core = (project / "src/coder_frog/core.py").read_text("utf-8")
+    runs = {
+        "coder": [
+            agent(
+                ("src/coder_frog/core.py", BUGGY_CORE), ("tests/unit/test_core.py", NO_ZERO_TEST)
+            ),
+            agent(("src/coder_frog/core.py", fixed_core), ("tests/unit/test_core.py", UNIT_TEST)),
+        ],
+        "qa": [
+            agent(("tests/acceptance/test_classify.py", STEPS), said="QA-NOTE-77: zero is broken"),
+            agent(),
+        ],
+    }
+    code, lines = run_harness(project, runs, stages=("coder", "qa"))
+    assert code == 0, "\n".join(lines)
+    assert "ReworkStarted" in types(project)
+
+    first, rework = received(tmp_path, "coder", 1)["stdin"], received(tmp_path, "coder", 2)["stdin"]
+    assert "## Files changed in this run so far" not in first
+    assert (
+        "- src/coder_frog/core.py (modified)\n"
+        "- tests/acceptance/test_classify.py (added)\n"
+        "- tests/unit/test_core.py (added)\n"
+    ) in rework
+    assert "## Failing acceptance results from the QA gate (rework 1 of 1)" in rework
+    assert "QA-NOTE-77" not in rework  # facts from git and the gate, never QA's words
+    recorded = json.loads(
+        (project / ".frog-dev/runs/1/agents/coder-r1-a1/input.json").read_text("utf-8")
+    )
+    assert [f["path"] for f in recorded["changed_files"]] == [
+        "src/coder_frog/core.py",
+        "tests/acceptance/test_classify.py",
+        "tests/unit/test_core.py",
+    ]
+
+    # QA's step definitions from before the rework are committed when QA passes,
+    # though the rework QA didn't touch them: the run ends with a clean tree.
+    assert workspace.dirty_paths(project) == []
+    assert git_out(project, "log", "-1", "--format=%s") == "test(qa): classify.feature (rework 1)"
+    assert git_out(project, "show", "--name-only", "--format=", "HEAD").split() == [
+        "tests/acceptance/test_classify.py"
     ]
 
 

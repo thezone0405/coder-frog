@@ -62,6 +62,36 @@ def test_sections_come_in_the_fixed_order() -> None:
     assert text.startswith("# Project rules")  # CLAUDE.md §2.6: project rules first
 
 
+CHANGED = (("tests/unit/test_a.py", "added"), ("src/coder_frog/a.py", "modified"))
+
+
+def test_rework_coder_gets_the_files_changed_so_far() -> None:
+    agent = build(rework_cycle=1, rework_results=[check("bdd", False)], changed_files=CHANGED)
+    text = agent.render()
+    section = (
+        "## Files changed in this run so far\n"
+        "From git: every file under src/ and tests/ that differs from the commit the run "
+        "started from (committed by earlier stages, or not committed yet).\n"
+        "- src/coder_frog/a.py (modified)\n"
+        "- tests/unit/test_a.py (added)\n"
+    )
+    assert section in text
+    assert (
+        text.index("## Failing acceptance results") < text.index(section) < text.index("## Paths")
+    )
+    assert agent.to_dict()["changed_files"] == [
+        {"path": "src/coder_frog/a.py", "status": "modified"},
+        {"path": "tests/unit/test_a.py", "status": "added"},
+    ]
+    assert "## Files changed in this run so far" not in build().render()
+
+
+@pytest.mark.parametrize(("role", "rework_cycle"), [("coder", 0), ("qa", 1), ("cleaner", 1)])
+def test_only_the_rework_coder_gets_the_files_changed(role: str, rework_cycle: int) -> None:
+    with pytest.raises(ValueError, match="files changed so far"):
+        build(role, rework_cycle=rework_cycle, changed_files=CHANGED)
+
+
 def test_project_rules_are_verbatim_and_hashed() -> None:
     agent = build()
     assert (

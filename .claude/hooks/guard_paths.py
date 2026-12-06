@@ -34,6 +34,13 @@ def decide(event: dict[str, Any], role_name: str | None) -> str | None:
     tool_input = event.get("tool_input") or {}
 
     if tool in READ_ONLY_TOOLS:
+        target = policy.run_record_target(tool, tool_input, event.get("cwd"))
+        if target is not None:
+            return (
+                f'"{target}" holds other agents\' records (prompts, transcripts, final '
+                "messages); no agent may read them. Gate reports in "
+                ".frog-dev/runs/<n>/reports/ are readable."
+            )
         return None
 
     if tool in EDIT_TOOLS:

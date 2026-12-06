@@ -136,10 +136,89 @@ class TestAllowedCommand:
             (CLEANER, f"{VENV_PYTHON} -m ruff check --fix"),
             (HARDENER, f"{VENV_PYTHON} -m ruff format src/coder_frog tests/unit"),
             (CLEANER, f"{VENV_PYTHON} scripts/gates.py coverage extra"),
+            (CODER, f"{VENV_PYTHON} -m pytest tests/unit/.frog-dev/runs/1/run.log"),
         ],
     )
     def test_blocked(self, role: policy.Role, command: str) -> None:
         assert policy.allowed_command(role, command) is None
+
+
+# --- Run records: no agent reads another agent's words ----------------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".frog-dev/runs/3/agents/qa-r0-a1/run.json",
+        ".frog-dev/runs/3/agents/coder-r1-a2/transcript.jsonl",
+        ".frog-dev/runs/12/events.jsonl",
+        ".frog-dev/runs/12/run.log",
+    ],
+)
+def test_run_records(path: str) -> None:
+    assert policy.is_run_record(path)
+    assert policy.reaches_run_records(path)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".frog-dev/runs/3/reports/0004-coder-gate-a1/gate.json",
+        ".frog-dev/runs/3/reports",
+        ".frog-dev/scratch/reports/unit.xml",
+        "src/coder_frog/x.py",
+        "scripts/CLAUDE.md",
+    ],
+)
+def test_gate_reports_and_everything_else_are_readable(path: str) -> None:
+    assert not policy.reaches_run_records(path)
+
+
+@pytest.mark.parametrize("path", [".frog-dev", ".frog-dev/runs", ".frog-dev/runs/7"])
+def test_folders_holding_run_records_reach_them(path: str) -> None:
+    assert policy.reaches_run_records(path)
+    assert not policy.is_run_record(path)
+
+
+@pytest.mark.parametrize(
+    ("tool", "tool_input", "expected"),
+    [
+        (
+            "Read",
+            {"file_path": ".frog-dev/runs/1/agents/qa-r0-a1/run.json"},
+            ".frog-dev/runs/1/agents/qa-r0-a1/run.json",
+        ),
+        (
+            "Read",
+            {"file_path": str(REPO_ROOT / ".frog-dev" / "runs" / "1" / "events.jsonl")},
+            ".frog-dev/runs/1/events.jsonl",
+        ),
+        ("Read", {"file_path": "tests/../.frog-dev/runs/1/run.log"}, ".frog-dev/runs/1/run.log"),
+        ("Read", {"file_path": ".frog-dev/runs/1/reports/0003-qa-gate-a1/gate.json"}, None),
+        ("Read", {"file_path": "src/coder_frog/x.py"}, None),
+        ("Glob", {"pattern": ".frog-dev/runs/**/*"}, ".frog-dev/runs"),
+        ("Glob", {"pattern": "**/*.json", "path": ".frog-dev/runs/1"}, ".frog-dev/runs/1"),
+        (
+            "Glob",
+            {"pattern": f"{REPO_ROOT.as_posix()}/.frog-dev/runs/2/agents/**"},
+            ".frog-dev/runs/2/agents",
+        ),
+        # From the root: names only, which the deny rules hide anyway.
+        ("Glob", {"pattern": "**/run.json"}, None),
+        ("Glob", {"pattern": "*.json", "path": ".frog-dev/runs/1/reports"}, None),
+        ("Grep", {"pattern": "said", "path": ".frog-dev/runs"}, ".frog-dev/runs"),
+        ("Grep", {"pattern": "said", "glob": ".frog-dev/runs/**"}, ".frog-dev/runs"),
+        ("Grep", {"pattern": "x"}, None),
+        ("Edit", {"file_path": ".frog-dev/runs/1/run.log"}, None),  # edits: PROTECTED's job
+    ],
+)
+def test_run_record_target(tool: str, tool_input: dict[str, str], expected: str | None) -> None:
+    assert policy.run_record_target(tool, tool_input) == expected
+
+
+def test_deny_rules_hide_run_records_from_reading() -> None:
+    reads = [r for r in policy.deny_rules() if r.startswith("Read(")]
+    assert reads == [f"Read({glob})" for glob in policy.RUN_RECORDS]
 
 
 def test_agent_gate_reports_are_tolerated_tool_caches() -> None:
@@ -157,6 +236,22 @@ def test_agent_gate_reports_are_tolerated_tool_caches() -> None:
 )
 def test_agents_cant_pass_gate_options_or_globs(command: str) -> None:
     assert policy.allowed_command(HARDENER, command) is None
+
+
+@pytest.mark.parametrize(
+    ("path", "writer"),
+    [
+        ("tests/acceptance/test_x.py", "qa"),
+        ("tests/e2e/test_x.py", "qa"),
+        ("src/coder_frog/x.py", None),  # Coder and Cleaner
+        ("tests/unit/test_x.py", None),  # Coder, Cleaner and Hardener
+        ("tests/contract/test_x.py", None),  # Coder and Hardener
+        ("scripts/gates.py", None),  # protected: nobody
+        ("README.md", None),
+    ],
+)
+def test_sole_writer(path: str, writer: str | None) -> None:
+    assert policy.sole_writer(path) == writer
 
 
 def test_write_scopes_are_not_protected() -> None:

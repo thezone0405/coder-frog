@@ -35,6 +35,13 @@ def bash(command: str) -> dict:
     return {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(REPO_ROOT)}
 
 
+def read(path: str) -> dict:
+    return {"tool_name": "Read", "tool_input": {"file_path": path}, "cwd": str(REPO_ROOT)}
+
+
+RECORDS = "other agents' records"
+
+
 @pytest.mark.parametrize(
     "payload",
     [
@@ -43,6 +50,8 @@ def bash(command: str) -> dict:
         bash(f"{VENV_PYTHON} scripts/gates.py coder"),
         {"tool_name": "Read", "tool_input": {"file_path": str(REPO_ROOT / "CLAUDE.md")}},
         {"tool_name": "Grep", "tool_input": {"pattern": "x"}},
+        read(".frog-dev/runs/1/reports/0003-qa-gate-a1/gate.json"),
+        {"tool_name": "Glob", "tool_input": {"pattern": "**/*.py"}, "cwd": str(REPO_ROOT)},
     ],
 )
 def test_allows(payload: dict) -> None:
@@ -60,6 +69,10 @@ def test_allows(payload: dict) -> None:
         (edit(""), "outside the repository"),
         (bash("git push"), "command not allowed"),
         ({"tool_name": "WebFetch", "tool_input": {"url": "https://x"}}, "not available"),
+        (read(".frog-dev/runs/1/agents/qa-r0-a1/run.json"), RECORDS),
+        (read(str(REPO_ROOT / ".frog-dev" / "runs" / "1" / "events.jsonl")), RECORDS),
+        ({"tool_name": "Glob", "tool_input": {"pattern": ".frog-dev/runs/**/*"}}, RECORDS),
+        ({"tool_name": "Grep", "tool_input": {"pattern": "said", "path": ".frog-dev"}}, RECORDS),
     ],
 )
 def test_blocks(payload: dict, reason: str) -> None:

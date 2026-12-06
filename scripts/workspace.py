@@ -155,6 +155,26 @@ def changed_since(root: Path, before: Snapshot, exclude: tuple[str, ...] = ()) -
     return Changes(sorted(files), sorted(ignored), sorted(internals))
 
 
+_STATUS_WORDS = {"A": "added", "D": "deleted"}
+
+
+def changed_since_commit(root: Path, base: str, folders: tuple[str, ...]) -> list[tuple[str, str]]:
+    """(path, "added" | "modified" | "deleted") for every file under `folders` that
+    differs from commit `base`: committed since, staged, unstaged or untracked.
+    Sorted by path. Git-ignored files don't count."""
+    diff = git(root, "diff", "--name-status", "--no-renames", "-z", base, "--", *folders)
+    if diff.returncode != 0:
+        raise ValueError(f"git diff against {base!r} failed: {diff.stderr.strip()}")
+    tokens = [t for t in diff.stdout.split("\0") if t]
+    changes = {
+        tokens[i + 1]: _STATUS_WORDS.get(tokens[i][:1], "modified")
+        for i in range(0, len(tokens) - 1, 2)
+    }
+    untracked = git(root, "ls-files", "-z", "--others", "--exclude-standard", "--", *folders)
+    changes |= {p: "added" for p in untracked.stdout.split("\0") if p}
+    return sorted(changes.items())
+
+
 def restore(root: Path, paths: list[str], before: Snapshot) -> None:
     """Put each of `paths` back exactly as it was when `before` was taken."""
     for rel in sorted(paths):

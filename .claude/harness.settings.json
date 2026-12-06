@@ -31,7 +31,10 @@
       "Edit(tests/fixtures/**)",
       "Edit(**/sitecustomize.py)",
       "Edit(**/usercustomize.py)",
-      "Edit(**/*.pth)"
+      "Edit(**/*.pth)",
+      "Read(.frog-dev/runs/*/agents/**)",
+      "Read(.frog-dev/runs/*/events.jsonl)",
+      "Read(.frog-dev/runs/*/run.log)"
     ]
   },
   "hooks": {

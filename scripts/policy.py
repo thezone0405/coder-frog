@@ -1,9 +1,10 @@
-"""What each internal-harness agent may change and run (scripts/CLAUDE.md §8.2, §8.3).
+"""What each internal-harness agent may change, read and run (scripts/CLAUDE.md §8.2, §8.3).
 
-The single source of truth for write scopes, protected paths and allowed
-commands. Used by the guard hook (.claude/hooks/guard_paths.py), by
-workspace.py's post-run diff and by the harness when it builds an agent's
-permission rules. Standard library only.
+The single source of truth for write scopes, protected paths, unreadable run
+records and allowed commands. Used by the guard hook
+(.claude/hooks/guard_paths.py), by workspace.py's post-run diff, by the
+post-run transcript check (agent_runner.run_record_reads) and by the harness
+when it builds an agent's permission rules. Standard library only.
 
 Paths are repo-relative with forward slashes, as git prints them.
 """
@@ -13,9 +14,11 @@ from __future__ import annotations
 import os
 import re
 import shlex
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -61,6 +64,18 @@ PROTECTED: tuple[str, ...] = (
     "**/usercustomize.py",
     "**/*.pth",
 )
+
+# The harness's records of earlier agents: their prompts, transcripts and final
+# messages, and the run logs that quote them. No agent may read them, so one
+# agent's output never reaches another (CLAUDE.md §2.5). The gate reports next to
+# them (.frog-dev/runs/<n>/reports/) stay readable: agents are pointed to them.
+RUN_RECORDS: tuple[str, ...] = (
+    ".frog-dev/runs/*/agents/**",
+    ".frog-dev/runs/*/events.jsonl",
+    ".frog-dev/runs/*/run.log",
+)
+# Folders that hold run records: a Glob or Grep rooted at one would reach them.
+_RUN_RECORD_PARENTS: tuple[str, ...] = (".frog-dev", ".frog-dev/runs", ".frog-dev/runs/*")
 
 # Files tools create while agents run tests. Tolerated by the post-run diff;
 # the harness deletes them before every gate.
@@ -213,9 +228,27 @@ def is_tool_cache(path: str) -> bool:
     return matches_any(path, TOOL_CACHES)
 
 
+def is_run_record(path: str) -> bool:
+    return matches_any(path, RUN_RECORDS)
+
+
+def reaches_run_records(path: str) -> bool:
+    """True if reading or searching at `path` could return run records: it is one,
+    lies inside one, or is a folder that holds some. Gate reports don't count."""
+    return (
+        is_run_record(path) or is_run_record(path + "/x") or matches_any(path, _RUN_RECORD_PARENTS)
+    )
+
+
 def may_write(role: Role, path: str) -> bool:
     """True if `role` may create, modify or delete the repo-relative `path`."""
     return matches_any(path, role.write_scope) and not is_protected(path)
+
+
+def sole_writer(path: str) -> str | None:
+    """The name of the one role that may write `path`; None if none or several may."""
+    writers = [name for name, role in ROLES.items() if may_write(role, path)]
+    return writers[0] if len(writers) == 1 else None
 
 
 # --- Path normalization ------------------------------------------------------
@@ -223,12 +256,13 @@ def may_write(role: Role, path: str) -> bool:
 _GIT_BASH_DRIVE = re.compile(r"^/([a-zA-Z])/(.*)$")
 
 
-def to_repo_relative(raw: str, cwd: str | None = None) -> str | None:
+def to_repo_relative(raw: str, cwd: str | None = None, root: Path = REPO_ROOT) -> str | None:
     """Normalize a path from a tool call to repo-relative POSIX form.
 
     Returns None when the path is outside the repository (or can't be resolved).
     Resolves `..` and symlinks, accepts Git Bash drive paths (`/c/Users/...`)
-    on Windows, and compares case-insensitively there.
+    on Windows, and compares case-insensitively there. `root`: the repository
+    (this one by default).
     """
     if not raw:
         return None
@@ -236,19 +270,58 @@ def to_repo_relative(raw: str, cwd: str | None = None) -> str | None:
         raw = f"{m.group(1)}:/{m.group(2)}"
     path = Path(raw)
     if not path.is_absolute():
-        path = Path(cwd or REPO_ROOT) / path
+        path = Path(cwd or root) / path
     try:
         resolved = path.resolve(strict=False)
     except (OSError, RuntimeError):
         return None
-    root = os.path.normcase(str(REPO_ROOT.resolve()))
+    root_text = str(root.resolve())
     target = os.path.normcase(str(resolved))
-    if target == root:
+    if target == os.path.normcase(root_text):
         return None  # the repository root itself is never a writable file
-    if not target.startswith(root + os.sep):
+    if not target.startswith(os.path.normcase(root_text) + os.sep):
         return None
-    rel = str(resolved)[len(str(REPO_ROOT.resolve())) + 1 :]
-    return rel.replace(os.sep, "/")
+    return str(resolved)[len(root_text) + 1 :].replace(os.sep, "/")
+
+
+# --- Reading run records -----------------------------------------------------------
+
+_WILDCARD = re.compile(r"[*?\[\]{}]")
+
+
+def _literal_prefix(pattern: str) -> str:
+    """The leading folders of a glob pattern, up to the first one with a wildcard."""
+    literal: list[str] = []
+    for part in pattern.replace("\\", "/").split("/"):
+        if _WILDCARD.search(part):
+            break
+        literal.append(part)
+    return "/".join(literal)
+
+
+def run_record_target(
+    tool: str, tool_input: Mapping[str, Any], cwd: str | None = None, root: Path = REPO_ROOT
+) -> str | None:
+    """The repo-relative path a Read, Glob or Grep call aims at, if that reaches run
+    records (`reaches_run_records`); None otherwise or for any other tool.
+
+    Read: its file. Glob: its folder plus the pattern's literal leading folders
+    (`.frog-dev/runs/**` aims at `.frog-dev/runs`). Grep: its folder plus the
+    literal leading folders of its `glob` filter.
+    """
+    if tool == "Read":
+        target = str(tool_input.get("file_path") or "")
+    elif tool in ("Glob", "Grep"):
+        base = str(tool_input.get("path") or cwd or root)
+        prefix = _literal_prefix(str(tool_input.get("pattern" if tool == "Glob" else "glob") or ""))
+        if prefix and (Path(prefix).is_absolute() or _GIT_BASH_DRIVE.match(prefix)):
+            target = prefix
+        else:
+            target = str(Path(base) / prefix) if prefix else base
+    else:
+        return None
+    rel = to_repo_relative(target, cwd, root)
+    return rel if rel is not None and reaches_run_records(rel) else None
 
 
 # --- Commands ------------------------------------------------------------------
@@ -264,7 +337,7 @@ def _safe_extra_args(args: tuple[str, ...]) -> bool:
     for arg in args:
         if arg in _SAFE_FLAGS:
             continue
-        if not _SAFE_ARG.match(arg) or ".." in arg:
+        if not _SAFE_ARG.match(arg) or ".." in arg or ".frog-dev" in arg.lower():
             return False
     return True
 
@@ -308,5 +381,8 @@ def allowed_tool_rules(role: Role) -> list[str]:
 
 
 def deny_rules() -> list[str]:
-    """`permissions.deny` rules for .claude/harness.settings.json (deny wins)."""
-    return [f"Edit({glob})" for glob in PROTECTED]
+    """`permissions.deny` rules for .claude/harness.settings.json (deny wins).
+
+    A `Read(<glob>)` rule also hides the files from Glob and Grep (checked live).
+    """
+    return [f"Edit({glob})" for glob in PROTECTED] + [f"Read({glob})" for glob in RUN_RECORDS]
