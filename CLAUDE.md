@@ -1,65 +1,48 @@
 # CLAUDE.md
 
-coder-frog is a **standalone, language-agnostic orchestration harness** for deterministic, spec-driven coding.
-It's started inside any project directory. It reads the project's `FROG.yaml` and its Gherkin `.feature` files, then drives a fixed pipeline of AI agents (Coder → Cleaner → Hardener → QA). Deterministic tool runs (unit, lint/CRAP, mutation, BDD) feed every agent and decide every gate.
+coder-frog is a **standalone, language-agnostic orchestration harness** for deterministic, spec-driven coding. Started inside a project directory, it reads the project's `FROG.yaml` and Gherkin `.feature` files and drives a fixed pipeline of AI agents (Coder → Cleaner → Hardener → QA). Deterministic tool runs (unit, lint/CRAP, mutation, BDD) feed every agent and decide every gate. Python is the first target language; others come later as adapters, without changing the core.
 
-Python is the first target language. Others are added later as adapters, without changing the core.
-
-Rules marked **MUST** / **MUST NOT** are hard rules. Code that breaks one is wrong even if it works.
-If a task seems to need breaking one, stop and ask. Don't work around it.
-
----
+**MUST** / **MUST NOT** are hard rules: code that breaks one is wrong even if it works. If a task seems to need breaking one, stop and ask (a harness agent says so in its final message). Don't work around it.
 
 ## 1. Priority order
 
-When goals conflict, resolve them in this order:
+When goals conflict: (1) **sequence of execution / determinism**: the same inputs give the same pipeline steps, events, agent inputs and gate decisions, in the same order; (2) **transparency**: everything is visible live and in the logs (§3.6); (3) **architectural boundaries** (§4); (4) correctness of individual features; (5) performance and concurrency. Never trade (1) or (2) for (5). Parallelism is allowed only where it can't change the order of observable events.
 
-1. **Sequence of execution / determinism.** The same inputs produce the same pipeline steps, events, agent inputs and gate decisions, in the same order.
-2. **Transparency.** Everything that happens is visible to the user, live and in the logs (§3.6).
-3. **Architectural boundaries** (hexagonal; see §4).
-4. Correctness of individual features.
-5. Performance and concurrency.
-
-Never trade (1) or (2) for (5). Speed from parallelism is allowed only when it can't change the order of observable events.
-
-**What "deterministic" means here:** agents (LLMs) are not deterministic, and we don't pretend they are. The **harness** is deterministic. Given the same recorded agent outputs and tool results, it **MUST** make the same decisions: which stage runs next, what input each agent receives, and whether each gate passes or fails. Agent outputs are recorded so any run can be replayed exactly (§3.5).
-
----
+Agents (LLMs) aren't deterministic, and we don't pretend they are. The **harness** is: given the same recorded agent outputs and tool results, it **MUST** make the same decisions (next stage, each agent's input, each gate's result). Agent outputs are recorded so any run can be replayed exactly (§3.5).
 
 ## 2. Product model
 
 ### 2.1 Standalone runtime
 
-- coder-frog is its own CLI platform. At runtime it **MUST NOT** depend on npm, Poetry, pip or any other package manager or CLI being installed.
-- Poetry is used only to **develop and build** coder-frog itself. It's never needed by end users.
-- The only external commands the harness runs are the ones **declared in the project's `FROG.yaml`** (test runners, CRAP and mutation tools, and so on). The harness never guesses or hardcodes the target project's tooling.
-- It's invoked from inside a project directory, which becomes the workspace root. All paths resolve against it.
+- coder-frog is its own CLI. At runtime it **MUST NOT** depend on npm, Poetry, pip or any other package manager or CLI. Poetry is only for developing and building coder-frog; end users never need it.
+- It runs only commands **declared in the project's `FROG.yaml`**, never guessing or hardcoding the project's tooling.
+- The directory it's invoked from is the workspace root; all paths resolve against it.
 
 ### 2.2 Inputs
 
-- **`FROG.yaml`** (project root): the contract between a project and the harness. It declares the commands for each stage, how their output is read, thresholds, and iteration limits. It's validated against a schema at startup, and an invalid config stops the run before any agent starts.
-- **Gherkin `.feature` files:** the **primary specification**. The Coder agent implements exactly what the features specify. The features are the source of truth for "done."
-- **The target project's `CLAUDE.md`:** the project's own rules and architecture definition. It governs **how** the code is written, while the features define **what** is built. See §2.6.
+- **`FROG.yaml`** (project root): the project–harness contract: each stage's commands, how their output is read, thresholds and iteration limits. It's validated against a schema at startup; an invalid config stops the run before any agent starts.
+- **Gherkin `.feature` files:** the **primary specification** and the source of truth for "done". The Coder implements exactly what they specify.
+- **The target project's `CLAUDE.md`:** governs **how** code is written; the features define **what** is built (§2.6).
 
-Illustrative shape (**provisional**: the schema lives in `domain/config` and this example must be kept in sync with it):
+Illustrative shape (**provisional**: the schema lives in `domain/config`; keep this in sync with it):
 
 ```yaml
 version: 1
 language: python
-features: features/ # where .feature files live
-project_rules: # the target project's rules (§2.6)
-  paths: [CLAUDE.md] # default; read in this order
-  required: false # true = stop the run if missing
+features: features/     # where .feature files live
+project_rules:          # §2.6
+  paths: [CLAUDE.md]    # default; read in this order
+  required: false       # true = stop the run if missing
 commands:
   unit: { run: "pytest -q", format: junit, report: .frog/reports/unit.xml }
   lint: { run: "ruff check .", format: ruff-json, report: .frog/reports/lint.json }
   crap: { run: "...", format: crap-json, report: .frog/reports/crap.json }
   mutation: { run: "...", format: mutation-json, report: .frog/reports/mutation.json }
   bdd: { run: "...", format: cucumber-json, report: .frog/reports/bdd.json }
-thresholds: # all configurable per project; defaults shown
-  crap_max: 7 # default 7: CRAP is kept deliberately low
+thresholds:             # configurable per project; defaults shown
+  crap_max: 7           # kept deliberately low
   mutation_survivors_max: 0
-limits: # every loop MUST be bounded; reaching any limit fails the run (§2.4)
+limits:                 # every loop MUST be bounded; reaching a limit fails the run (§2.4)
   coder_iterations: 3
   cleaner_iterations: 3
   hardener_iterations: 3
@@ -68,360 +51,276 @@ limits: # every loop MUST be bounded; reaching any limit fails the run (§2.4)
 
 ### 2.3 Agents
 
-Agents are **pluggable roles** and **ephemeral**: each invocation is a new agent with a clean context (§2.5). These four are the initial set, not a closed list:
+Agents are **pluggable roles** (these four are the initial set, not a closed list) and **ephemeral**: each invocation is a new agent with a clean context (§2.5).
 
-| Agent | Responsibility | Pre-run by the harness | Input (facts only) | Stage done when (gate) |
+| Agent | Responsibility | Pre-run | Input (facts only) | Stage done when (gate) |
 |---|---|---|---|---|
-| **Coder** | Implements the `.feature` scenarios. Writes unit tests, which also serve as a record of what changed and why. | `unit` | Feature file(s) and unit-test results. On rework, also the failing BDD results. | **All unit tests pass** |
-| **Cleaner** | Code cleanliness: lint and reducing CRAP scores | `lint` + `crap` | Lint and CRAP results | Lint passes, CRAP ≤ `crap_max`, unit tests pass |
+| **Coder** | Implements the scenarios. Writes unit tests, which also record what changed and why | `unit` | Feature file(s), unit results; on rework also the failing BDD results | **All unit tests pass** |
+| **Cleaner** | Code cleanliness: lint and lower CRAP scores | `lint` + `crap` | Lint and CRAP results | Lint passes, CRAP ≤ `crap_max`, unit tests pass |
 | **Hardener** | Kills surviving mutants by strengthening tests | `mutation` | Surviving mutants | Survivors ≤ `mutation_survivors_max`, unit tests pass |
-| **QA** | Owns the acceptance tests (BDD): writes and fixes the step definitions and acceptance-test code, analyses the BDD results, and does end-to-end QA of the feature | `bdd` | Feature file(s) and BDD results | BDD passes, unit tests pass |
+| **QA** | Owns the acceptance tests (BDD): writes and fixes step definitions and acceptance-test code, analyses BDD results, does end-to-end QA of the feature | `bdd` | Feature file(s), BDD results | BDD passes, unit tests pass |
 
-Every agent's input also always includes the target project's `CLAUDE.md`, placed first (§2.6).
+Every input starts with the target project's `CLAUDE.md` (§2.6). **Threshold defaults** (`crap_max: 7`, `mutation_survivors_max: 0`) apply when `FROG.yaml` sets no value. They live only in the `domain/config` schema, never repeated in code. The effective value and its source (`FROG.yaml` or default) are shown at run start (§3.6).
 
-**Threshold defaults.** Thresholds are configurable in `FROG.yaml`. When one isn't set, the domain default applies: **`crap_max: 7`**, `mutation_survivors_max: 0`. Defaults live in one place, the `domain/config` schema, and are never repeated elsewhere in code. The effective value, and whether it came from `FROG.yaml` or the default, is shown at the start of the run (§3.6).
+**Hard rule: `.feature` files are read-only for every agent.** No agent, of any current or future role, **MAY** create, modify, rename or delete one: the specification belongs to humans. (QA may change step definitions and acceptance-test code, never the `.feature` files.) Prompts say so, but the harness **MUST NOT** rely on that:
 
-**Hard rule: `.feature` files are read-only for every agent.**
-
-- No agent (Coder, Cleaner, Hardener, QA, or any future role) **MAY** create, modify, rename or delete a `.feature` file. The specification belongs to humans. Agents implement and test against it, and never change it. (QA may change step definitions and acceptance-test code, never the `.feature` files they implement.)
-- Agents' prompts say this, but the harness **MUST NOT** rely on that. It enforces the rule itself:
-  - Before each agent run, it records a content hash of every `.feature` file in the workspace (sorted path order).
-  - After the run, before any gate, it checks them again. Any difference (changed, added, removed or renamed) emits a `FeatureFileTampered` event. The harness restores the files from its snapshot and treats that agent step as failed.
-  - Where the `Workspace`/`AgentRunner` adapter can enforce it, `.feature` paths are also denied to agents for writing, as a first line of defence. The hash check stays mandatory regardless.
-- If a feature seems wrong, ambiguous or impossible to implement, the agent reports that in its output. The harness records it, shows it to the user, and the decision goes to a human.
+- Before each agent run it hashes every `.feature` file in the workspace (sorted path order); after the run, before any gate, it checks again. Any difference (changed, added, removed, renamed) emits `FeatureFileTampered`; the files are restored from the snapshot and the agent step fails.
+- Where the `Workspace`/`AgentRunner` adapter can, `.feature` paths are also write-denied to agents as a first line of defence. The hash check stays mandatory regardless.
+- If a feature seems wrong, ambiguous or impossible, the agent says so in its output. The harness records and shows it, and a human decides.
 
 ### 2.4 Pipeline (the state machine)
 
-**Every stage follows the same contract: run the tools first, then the agent, then the tools again.**
+Each stage runs **tools, then the agent, then the tools again**:
 
-1. **Pre-run:** the harness runs the stage's commands from `FROG.yaml`. Tests always run before any agent executes.
-2. **Skip check** (Cleaner and Hardener only): if the pre-run already passes the stage's gate, a `StageSkipped` event is recorded and shown, and the pipeline moves on. Coder and QA are never skipped.
-3. **Agent:** the harness starts a new ephemeral agent. Its clean context is built from the pre-run's **factual results** (§2.5), and it runs inside the read-only guards (§2.3).
-4. **Gate:** the harness re-runs the stage's commands, **plus the unit tests** (an agent that breaks the unit tests fails its gate). Pass: move to the next stage. Fail: go back to step 3 with the new results and a new agent, up to the stage's limit.
-5. **Limit:** reaching a limit emits `StageLimitReached`, then `RunFailed`. The run stops, and the result needs human review. Limits never lead to the next stage.
+1. **Pre-run** the stage's `FROG.yaml` commands. Tests always run before any agent.
+2. **Skip** (Cleaner and Hardener only): if the pre-run already passes the gate, record and show `StageSkipped` and move on. Coder and QA are never skipped.
+3. **Agent:** a new ephemeral agent, its context built from the pre-run's **factual results** (§2.5), inside the read-only guards (§2.3).
+4. **Gate:** re-run the stage's commands **plus the unit tests** (an agent that breaks them fails its gate). Pass: next stage. Fail: back to step 3 with the new results and a new agent, up to the stage's limit.
+5. **Limit reached:** `StageLimitReached`, then `RunFailed`. The run stops for human review; a limit never leads to the next stage.
 
-```
-START
-  ▼
-CODER     pre-run unit ─► Coder ─► gate: all unit tests pass ─fail─► new Coder (≤ coder_iterations)
-  │ pass
-  ▼
-CLEANER   pre-run lint+CRAP ─(already passing → skip)─► Cleaner ─► gate: lint+CRAP+unit ─fail─► new Cleaner (≤ cleaner_iterations)
-  │ pass / skipped
-  ▼
-HARDENER  pre-run mutation ─(no survivors → skip)─► Hardener ─► gate: mutation+unit ─fail─► new Hardener (≤ hardener_iterations)
-  │ pass / skipped                       QA runs ONLY after this stage passes or is skipped
-  ▼
-QA        pre-run BDD ─► QA ─► gate: BDD+unit
-  │ pass                     └─fail─► REWORK: back to CODER with a fresh context (≤ qa_rework_cycles)
-  ▼
-DONE              any limit reached ─► FAILED (StageLimitReached → RunFailed; needs human review)
-```
+Order: Coder → Cleaner → Hardener → QA → Done. The Coder stage is complete only when all unit tests pass; no later stage starts before. QA runs only after the Hardener stage passed or was skipped; a Hardener limit fails the run, never routes to QA. A failed QA gate means **rework** (≤ `qa_rework_cycles`): a new Coder gets the feature, a fresh unit pre-run and the failing BDD results, then Cleaner, Hardener and QA all run again in order.
 
-- **The harness, not the agents, decides every transition.** An agent **MUST NOT** call another agent, choose the next stage, or declare a gate passed.
-- **Gates are decided only by tool results**: exit codes plus parsed reports from the `FROG.yaml` commands, compared with configured thresholds. An agent claiming success is never evidence of success. **Agents can make a gate fail. They can never make one pass.**
-- **The Coder stage is complete only when all unit tests pass.** No later stage starts otherwise.
-- **QA runs only after the Hardener stage has passed or been skipped.** A Hardener limit is a run failure, never a route to QA.
-- **Rework:** a failed QA gate sends the pipeline back to the Coder stage. The new Coder receives the feature, a fresh unit pre-run and the failing BDD results, and then every later stage (Cleaner, Hardener, QA) runs again in order.
-- **Every loop is bounded** by `limits` in `FROG.yaml`. It never loops forever.
+- **The harness, not the agents, decides every transition.** An agent **MUST NOT** call another agent, choose the next stage or declare a gate passed.
+- **Gates are decided only by tool results:** exit codes plus parsed reports of the `FROG.yaml` commands, against configured thresholds. An agent's claim of success is never evidence. **Agents can make a gate fail, never pass.**
+- **Every loop is bounded** by `limits` in `FROG.yaml`. Nothing loops forever.
 
 ### 2.5 Clean context trajectories
 
-- Every agent invocation is **ephemeral** and starts with a **fresh context**. Conversation history never carries over between agents or between iterations of the same agent.
-- **An agent's input contains facts only:**
-  - The project rules (§2.6), always first.
-  - The `.feature` file(s).
-  - Normalized results of the harness's own tool runs (pre-run or failed gate).
-  - The relevant file paths and language hints (§5).
-- **Agent output is never passed to another agent.** That includes other agents' summaries, opinions and claimed fixes. They're recorded and shown to the user, but the next agent learns what happened only from fresh tool results.
-- That input is a domain model, serialized deterministically (sorted keys, sorted lists).
-- The exact input given to each agent invocation is recorded in the event log before the agent runs.
+- Every agent invocation is **ephemeral** with a **fresh context**. No history carries over between agents or between iterations of one agent.
+- **Input is facts only:** the project rules (§2.6), always first; the `.feature` file(s); normalized results of the harness's own tool runs (pre-run or failed gate); relevant file paths and language hints (§5).
+- **Agent output never reaches another agent**, including summaries, opinions and claimed fixes. It's recorded and shown to the user; the next agent learns what happened only from fresh tool results.
+- The input is a domain model, serialized deterministically (sorted keys and lists) and recorded in the event log before the agent runs.
 
 ### 2.6 The target project's `CLAUDE.md` comes first
 
-The project being worked on can have its own `CLAUDE.md`, defining its important rules and architecture. (This is separate from the file you're reading now, which governs development of coder-frog itself.)
+A target project can have its own `CLAUDE.md` defining its rules and architecture (separate from this file, which governs developing coder-frog).
 
-- **Every agent MUST prioritize the project's `CLAUDE.md`** for project rules and architecture decisions: layering, naming, patterns, libraries, testing conventions. Where it speaks, it overrides the harness's language defaults (§5) and the agent's own preferences.
-- **The harness injects it. Agents don't go looking for it.** At the start of a run, the harness reads the files listed in `project_rules.paths` (default `CLAUDE.md`, in the listed order) through the `ProjectRulesSource` port. It hashes them, records them in the event log, and puts them first in **every** agent input. This keeps them part of each clean context (§2.5) and makes runs replayable, whichever LLM provider is used.
-- **It's read once per run.** The content stays fixed for the whole run. Edits made mid-run don't take effect until the next run.
-- **It's read-only for agents.** Like `.feature` files, the configured project-rules files are covered by the same hash check, restore and failure handling (§2.3).
-- **What it can't override:** the project's `CLAUDE.md` governs *how* code is written. It can't change *what* is built (the `.feature` files) or the harness's own rules (gates, pipeline order, read-only files, iteration limits).
-- **Conflicts:** if the project's `CLAUDE.md` contradicts a feature, the agent reports the conflict instead of picking a side. The harness records it, and a human decides.
-- **If it's missing:** a `ProjectRulesMissing` event is recorded and the run continues with the language defaults, unless `project_rules.required: true`, in which case the run stops before any agent starts.
-
----
+- **Every agent MUST prioritize it** for rules and architecture: layering, naming, patterns, libraries, testing conventions. Where it speaks, it overrides the language defaults (§5) and the agent's own preferences.
+- **The harness injects it; agents don't look for it.** At run start it reads `project_rules.paths` (default `CLAUDE.md`, in listed order) through the `ProjectRulesSource` port, hashes them, records them in the event log and puts them first in **every** agent input. That keeps them in each clean context (§2.5) and runs replayable, whatever the LLM provider.
+- **Read once per run** (mid-run edits apply from the next run) and **read-only for agents**, with the same hash check, restore and failure handling as `.feature` files (§2.3).
+- It governs **how**, not **what**: it can't change the `.feature` files or the harness's own rules (gates, pipeline order, read-only files, iteration limits).
+- **Conflict with a feature:** the agent reports it instead of picking a side. The harness records it and a human decides.
+- **Missing:** a `ProjectRulesMissing` event is recorded and the run continues with language defaults, unless `project_rules.required: true`, which stops the run before any agent starts.
 
 ## 3. Hard rules: sequencing, determinism and transparency
 
 ### 3.1 The core is synchronous
 
-- `domain/`, `application/` and `ports/` **MUST NOT** use `async`/`await`, `asyncio`, threads or multiprocessing.
-- They **MUST NOT** import `asyncio`, `threading`, `concurrent.futures`, `pyee.asyncio` or `transitions.extensions.asyncio`.
-- The orchestrator processes **one event at a time** from a single queue. Each event is handled completely (state transition, listeners, log append) before the next one starts.
-- **Pipeline stages run strictly one after another.** Only one agent runs at a time, and a gate never runs at the same time as the agent it judges.
+- `domain/`, `application/` and `ports/` **MUST NOT** use `async`/`await`, `asyncio`, threads or multiprocessing, or import `asyncio`, `threading`, `concurrent.futures`, `pyee.asyncio` or `transitions.extensions.asyncio`.
+- The orchestrator handles **one event at a time** from a single queue, completely (state transition, listeners, log append) before the next.
+- **Stages run strictly one after another:** one agent at a time, and a gate never runs at the same time as the agent it judges.
 
-### 3.2 Async is allowed only inside driven adapters
+### 3.2 Async only inside driven adapters
 
-- Async code (e.g. `asyncio` subprocesses for commands, streaming agent I/O) **MAY** be used only inside `adapters/driven/` implementations.
-- Adapters **MUST** expose a **synchronous** port interface to the core. The async machinery stays hidden in the adapter.
-- Parallel work inside an adapter (e.g. running several commands at once) **MUST NOT** feed results back in the order they complete. Results are returned in a **deterministic order** (sorted by task ID / submission sequence).
+Async code (e.g. `asyncio` subprocesses, streaming agent I/O) **MAY** be used only inside `adapters/driven/`, which **MUST** expose a **synchronous** port to the core. Parallel work there **MUST NOT** return results in completion order; it returns them in a **deterministic order** (task ID / submission sequence).
 
 ### 3.3 State machine and events
 
-- The state machine adapter **MUST** use `transitions.Machine` (the sync version) with `queued=True`, so transitions never re-enter each other.
-- The event bus adapter **MUST** use the sync `pyee.EventEmitter`. Listeners run in the order they were registered. An `error` listener **MUST** be registered.
-- Timeouts, cancellations, command failures, agent failures, skips and iteration limits **MUST** enter the core as ordinary events (`CommandTimedOut`, `AgentFailed`, `StageSkipped`, `StageLimitReached`, `RunFailed`, …), not as exceptions that skip the state machine.
+- The state machine adapter **MUST** use the sync `transitions.Machine` with `queued=True`, so transitions never re-enter each other.
+- The event bus adapter **MUST** use the sync `pyee.EventEmitter`: listeners run in registration order, and an `error` listener **MUST** be registered.
+- Timeouts, cancellations, command and agent failures, skips and iteration limits **MUST** enter the core as ordinary events (`CommandTimedOut`, `AgentFailed`, `StageSkipped`, `StageLimitReached`, `RunFailed`, …), not as exceptions that skip the state machine.
 
 ### 3.4 Nondeterminism goes through ports
 
-The core **MUST NOT** call any of the following directly. Each comes in through a port:
+The core **MUST NOT** call these directly:
 
 | Forbidden in core | Use port |
 |---|---|
 | `datetime.now()`, `time.time()` | `Clock` |
-| `uuid.uuid4()`, `random` | `IdGenerator` (and no randomness at all in the core) |
+| `uuid.uuid4()`, `random` | `IdGenerator` (no randomness at all in the core) |
 | Project files (read, write, hash, diff) | `Workspace` |
 | `os.environ`, network | dedicated driven ports |
 | `subprocess` | `CommandRunner` |
 | LLM / agent calls | `AgentRunner` |
 
-- IDs are sequence numbers or content hashes, not random UUIDs.
-- Anything iterated from sets, dicts built from external sources, directory listings or globs **MUST** be sorted first. This includes discovered `.feature` files, which are processed in sorted path order.
-- Serialized output (event log, agent inputs, snapshots) **MUST** be stable: sorted keys, and timestamps only from the `Clock` port.
-- Commands **MUST** get an explicit `env` (fixed `TZ`, `LANG`/`LC_ALL`, plus language-specific pins such as `PYTHONHASHSEED`) and an explicit `cwd` (the workspace root). They never inherit the caller's environment, apart from variables `FROG.yaml` explicitly allows.
+- IDs are sequence numbers or content hashes, never random UUIDs.
+- Anything iterated from sets, dicts built from external sources, directory listings or globs **MUST** be sorted first, including discovered `.feature` files.
+- Serialized output (event log, agent inputs, snapshots) **MUST** be stable: sorted keys, timestamps only from `Clock`.
+- Commands **MUST** get an explicit `env` (fixed `TZ`, `LANG`/`LC_ALL`, language pins such as `PYTHONHASHSEED`) and `cwd` (the workspace root). They never inherit the caller's environment, except variables `FROG.yaml` explicitly allows.
 
 ### 3.5 The event log is the source of truth
 
-- Every event that enters the core is appended to an append-only event log (JSONL of domain events) **before** it's processed.
-- All nondeterministic results are **recorded**: agent inputs and outputs, files changed by agents (from `Workspace.diff`, never from the agent's own claim), command stdout/stderr, exit codes and parsed reports. Replays use the recorded values instead of calling agents or commands again.
-- **Replay invariant:** replaying a recorded log through the core **MUST** produce the identical sequence of states, agent inputs, gate decisions and emitted events. A test for this invariant is required and must stay green.
+- Every event entering the core is appended to an append-only log (JSONL of domain events) **before** it's processed.
+- All nondeterministic results are **recorded**: agent inputs and outputs, files changed by agents (from `Workspace.diff`, never the agent's claim), command stdout/stderr, exit codes and parsed reports. Replays use them instead of calling agents or commands again.
+- **Replay invariant:** replaying a recorded log through the core **MUST** produce the identical sequence of states, agent inputs, gate decisions and emitted events. A test for it is required and must stay green.
 
 ### 3.6 Transparency: nothing happens silently
 
-The user **MUST** always be able to see what the harness is doing, what it ran, what came back and why it decided what it did. They see it **live on the console** and **afterwards in the logs**.
+The user **MUST** always be able to see what the harness is doing, what it ran, what came back and why it decided what it did, **live on the console** and **afterwards in the logs**:
 
-**What must be visible** (console and logs):
-
-- **Run:** the run ID, workspace, loaded `FROG.yaml`, discovered features (sorted), and the project-rules files with their hashes (or `ProjectRulesMissing`).
-- **Stages:** start, skip (with the reason), iteration number against the limit (e.g. `Cleaner 2/3`), end.
-- **Commands:** the exact command line, `cwd`, start, duration, exit code, and the output (streamed live, and recorded in full).
-- **Gate decisions with their reasons:** the actual figures against the thresholds (e.g. `CRAP max 9.4 > 7 → FAIL (3 methods)`), never a bare pass/fail.
-- **Agents:** role, iteration, the input they were given (summary on the console, full in the logs), their activity while running (tools used, files read or edited), what they reported, and the files actually changed (from `Workspace.diff`).
-- **Guards and failures:** every `FeatureFileTampered`, restore, `AgentFailed`, `CommandTimedOut`, `StageLimitReached` and `RunFailed`, with the cause.
+- **Run:** run ID, workspace, loaded `FROG.yaml`, discovered features (sorted), project-rules files with their hashes (or `ProjectRulesMissing`).
+- **Stages:** start, skip with its reason, iteration against the limit (e.g. `Cleaner 2/3`), end.
+- **Commands:** exact command line, `cwd`, start, duration, exit code, output (streamed live, recorded in full).
+- **Gate decisions with reasons:** the actual figures against the thresholds (e.g. `CRAP max 9.4 > 7 → FAIL (3 methods)`), never a bare pass/fail.
+- **Agents:** role, iteration, input (summary on the console, full in the logs), activity while running (tools used, files read or edited), what they reported, and the files actually changed (`Workspace.diff`).
+- **Guards and failures:** every `FeatureFileTampered`, restore, `AgentFailed`, `CommandTimedOut`, `StageLimitReached` and `RunFailed`, with its cause.
 - **End of run:** a summary of every stage, gate, iteration and changed file, and the final status.
 
-**How it works:**
+How:
 
-- The console and the human-readable log are **observers**. They subscribe to the event bus and render domain events. Neither ever decides or changes anything. Because both render recorded events, `frog replay` shows the same console output as the original run.
-- Live streaming (command output, agent activity) may come straight from the adapter to the console as **display only**. The recorded event stays authoritative.
-- Logs live under `.frog/runs/<run-id>/`: `events.jsonl` (machine-readable, source of truth) and `run.log` (human-readable).
-- Console verbosity can be lowered (e.g. `--quiet`). The logs are **always complete**, whatever the console setting.
-- **No silent failures:** errors **MUST NOT** be swallowed. Every failure becomes an event with its cause and is shown to the user.
-- **Secrets are redacted** (API keys, tokens, variables marked secret) everywhere: console, `run.log` and `events.jsonl`. Being transparent never means leaking credentials.
-
----
+- The console and the human-readable log are **observers**: they subscribe to the event bus, render domain events, and never decide or change anything. Because they render recorded events, `frog replay` shows the same console output as the original run.
+- Live streaming (command output, agent activity) may go straight from the adapter to the console as **display only**; the recorded event stays authoritative.
+- Logs: `.frog/runs/<run-id>/events.jsonl` (machine-readable, source of truth) and `run.log` (human-readable). Console verbosity can be lowered (e.g. `--quiet`); the logs are **always complete**.
+- **No silent failures:** errors **MUST NOT** be swallowed. Every failure becomes an event with its cause, shown to the user.
+- **Secrets are redacted** (API keys, tokens, variables marked secret) in the console, `run.log` and `events.jsonl`.
 
 ## 4. Architecture: hexagonal (ports & adapters)
 
 ### 4.1 Principles
 
-- **Everything external sits behind a port.** The core depends only on ports (Python `typing.Protocol`), never on concrete technology.
-- **Every third-party dependency has an adapter.** A library is imported only inside the adapter that wraps it. Swapping a library (or an LLM provider, a YAML parser, a Gherkin parser) means writing a new adapter. The core and the other adapters stay unchanged.
-- **Swapping is done in one place.** Concrete adapters are chosen and wired only in the composition root (`bootstrap/`).
+- **Everything external sits behind a port.** The core depends only on ports (`typing.Protocol`), never on concrete technology.
+- **Each third-party dependency is imported only inside its own adapter.** Swapping a library (or an LLM provider, YAML or Gherkin parser) means a new adapter; the core and other adapters stay unchanged.
+- **Adapters are chosen and wired in one place**, the composition root (`bootstrap/`).
 - **Dependencies point inward:** `adapters → application → domain`, and `adapters → ports ← application`. Nothing in the core imports from `adapters/` or `bootstrap/`.
-
-**Single allowed exception:** `pydantic` may be used in `domain/` and `ports/` as the schema language for domain models, events and the `FROG.yaml` config schema. No other third-party import is allowed in the core.
+- **Single exception:** `pydantic` may be used in `domain/` and `ports/` as the schema language for domain models, events and the `FROG.yaml` schema. No other third-party import is allowed in the core.
 
 ### 4.2 Ports
 
-**Driving ports** (one per use case; the Typer CLI is the first adapter for all of them):
+**Driving ports**, one per use case (the Typer CLI is the first adapter for all of them): `RunPipeline` (run the full pipeline in a workspace → `RunResult`), `ReplayRun` (replay a recorded run through the core and confirm identical decisions → `ReplayResult`), `ValidateConfig` (check `FROG.yaml`, features and project rules without running anything → `ValidationReport`), `InitProject` (create a starter `FROG.yaml` for a language).
+
+**Driven ports**, what the core needs from outside. **(R)** = has a replay adapter.
 
 | Port | Purpose |
 |---|---|
-| `RunPipeline` | Run the full pipeline in a workspace → `RunResult` |
-| `ReplayRun` | Replay a recorded run through the core and confirm identical decisions → `ReplayResult` |
-| `ValidateConfig` | Check `FROG.yaml`, features and project rules without running anything → `ValidationReport` |
-| `InitProject` | Create a starter `FROG.yaml` for a language |
+| `ConfigSource` | Read `FROG.yaml`. The adapter parses it; the domain validates it |
+| `FeatureSource` | Discover and parse `.feature` files (sorted) |
+| `ProjectRulesSource` | Read the project-rules files → content + hash |
+| `AgentRunner` (R) | Run one ephemeral agent → `AgentOutput` (only what the agent *says*) |
+| `CommandRunner` (R) | Run `FROG.yaml` commands → `CommandResult` (batches in submission order) |
+| `ReportParser` | Tool output → domain report; one pure adapter per format |
+| `LanguageSupport` | Environment pins, config templates, agent hints |
+| `Workspace` (R) | List (sorted), hash, snapshot, diff, restore project files |
+| `EventStore` | Append-only event log under `.frog/runs/<id>/` |
+| `StateMachine` | Executes the domain's pipeline transitions table |
+| `EventBus` | Sync, ordered delivery to listeners (including the observers) |
+| `Clock` (R) / `IdGenerator` (R) | Time / run IDs and sequence numbers |
 
-**Driven ports** (what the core needs from outside):
-
-| Group | Port | Purpose | Replay adapter |
-|---|---|---|---|
-| Inputs | `ConfigSource` | Read `FROG.yaml`. The adapter parses it; the domain validates it. | – |
-| | `FeatureSource` | Discover and parse `.feature` files (sorted) | – |
-| | `ProjectRulesSource` | Read the project-rules files → content + hash | – |
-| Execution | `AgentRunner` | Run one ephemeral agent → `AgentOutput` (what the agent *says* only) | **yes** |
-| | `CommandRunner` | Run `FROG.yaml` commands → `CommandResult` (batches in submission order) | **yes** |
-| | `ReportParser` | Tool output → domain report, one adapter per format | – (pure) |
-| | `LanguageSupport` | Environment pins, config templates, agent hints | – |
-| Workspace & state | `Workspace` | List (sorted), hash, snapshot, diff, restore project files | **yes** |
-| | `EventStore` | Append-only event log under `.frog/runs/<id>/` | – |
-| Infrastructure | `StateMachine` | Executes the pipeline transitions table from the domain | – |
-| | `EventBus` | Sync, ordered delivery to listeners (including the observers) | – |
-| | `Clock` | Time | **yes** |
-| | `IdGenerator` | Run IDs, sequence numbers | **yes** |
-
-Port rules:
-
-- **What an agent changed is decided by `Workspace.diff`**, never by `AgentOutput`. That's the same principle as the gates: the agent's own report is never trusted.
-- **Report parsers form a registry:** `bootstrap/` passes `dict[ReportFormat, ReportParser]`, and the core picks one by the `format:` in `FROG.yaml`.
+- **What an agent changed is decided by `Workspace.diff`**, never by `AgentOutput`: as with gates, the agent's own report is never trusted.
+- **Report parsers form a registry:** `bootstrap/` passes `dict[ReportFormat, ReportParser]`; the core picks one by `format:` in `FROG.yaml`.
 - **Credentials** (LLM API keys etc.) live only in the `AgentRunner` adapter's configuration. The core never sees them.
-- **Console and log output are not ports.** They're observers subscribed to `EventBus` (§3.6).
-- **Replay mode** wires the replay adapters marked above, so recorded agent outputs, command results, file changes, times and IDs are served back. File changes are re-applied from the recording, so later gates see exactly the same code.
+- **Console and log output are not ports** but observers subscribed to `EventBus` (§3.6).
+- **Replay mode** wires the (R) adapters, which serve back recorded agent outputs, command results, file changes, times and IDs. File changes are re-applied, so later gates see exactly the same code.
 
 ### 4.3 Layout
 
-`src/` layout: only `src/coder_frog/` ships. Tests, docs and fixtures never ship.
+Only `src/coder_frog/` ships. Tests, docs and fixtures never ship.
 
 ```
-coder-frog/
-├── src/coder_frog/
-│   ├── __main__.py                 # `python -m coder_frog` → bootstrap
-│   ├── domain/                     # pure, sync, no I/O (pydantic only)
-│   │   ├── config/                 #   FROG.yaml schema (models + validation)
-│   │   ├── spec/                   #   Feature, Scenario, Step models
-│   │   ├── project_rules/          #   ProjectRules model (CLAUDE.md content + hash)
-│   │   ├── pipeline/               #   stages, transitions TABLE (plain data), limits
-│   │   ├── gates/                  #   report models + pass/fail rules (unit, lint, CRAP, mutation, BDD)
-│   │   ├── agents/                 #   roles, per-role context models
-│   │   │   └── prompts/            #     role instructions (.md, packaged as data)
-│   │   └── events/                 #   every domain event
-│   ├── application/                # use cases, sync
-│   │   ├── orchestrator.py         #   the single-queue event loop
-│   │   ├── context_builders/       #   one builder per agent role (facts only, §2.5)
-│   │   ├── guards/                 #   read-only check (.feature, project rules, .frog/)
-│   │   └── replay.py               #   replay a recorded log through the core
-│   ├── ports/
-│   │   ├── driving/                #   run_pipeline, replay_run, validate_config, init_project
-│   │   └── driven/                 #   one module per port: config_source, feature_source,
-│   │                               #     project_rules_source, agent_runner, command_runner,
-│   │                               #     report_parser, language_support, workspace,
-│   │                               #     event_store, state_machine, event_bus, clock,
-│   │                               #     id_generator
-│   ├── adapters/
-│   │   ├── driving/cli/            #   typer: frog's own CLI
-│   │   ├── driven/                 #   grouped by PORT, then by technology
-│   │   │   ├── agent_runner/       #     <provider>/, replay/   (LLM SDKs live here only)
-│   │   │   ├── command_runner/     #     asyncio_subprocess/, replay/   (async allowed HERE only)
-│   │   │   ├── config_source/      #     yaml/   (pyyaml, safe_load only)
-│   │   │   ├── feature_source/     #     gherkin/   (gherkin-official)
-│   │   │   ├── project_rules_source/
-│   │   │   ├── report_parser/      #     one per FORMAT: junit/, cucumber_json/, crap_json/,
-│   │   │   │                       #       mutation_json/, ruff_json/
-│   │   │   ├── language_support/   #     python/   (see §5)
-│   │   │   ├── workspace/          #     local/, replay/
-│   │   │   ├── event_store/        #     jsonl/
-│   │   │   ├── state_machine/      #     transitions/   (Machine, queued=True)
-│   │   │   ├── event_bus/          #     pyee/   (sync EventEmitter)
-│   │   │   ├── clock/              #     system/, replay/
-│   │   │   └── id_generator/       #     sequential/, replay/
-│   │   └── observers/              #   EventBus subscribers, display/log only (§3.6)
-│   │       ├── console/            #     live terminal output
-│   │       └── run_log/            #     human-readable .frog/runs/<id>/run.log
-│   └── bootstrap/                  # composition root: run-mode vs replay-mode wiring
-├── tests/
-│   ├── unit/                       # mirrors src/coder_frog/domain + application
-│   ├── contract/                   # one suite per port, run against every adapter
-│   ├── replay/                     # determinism / replay invariant
-│   ├── e2e/                        # full `frog` runs against fixture projects
-│   ├── fakes/                      # scripted agents, canned command results (tests only)
-│   └── fixtures/python_sample/     # FROG.yaml, features/, CLAUDE.md, src/, tests/
-├── docs/
-│   ├── architecture.md
-│   └── adr/                        # one short record per architectural decision
-├── CLAUDE.md
-└── pyproject.toml
+src/coder_frog/
+  __main__.py              # `python -m coder_frog` → bootstrap
+  domain/                  # pure, sync, no I/O (pydantic only)
+    config/                #   FROG.yaml schema (models + validation)
+    spec/                  #   Feature, Scenario, Step models
+    project_rules/         #   ProjectRules model (CLAUDE.md content + hash)
+    pipeline/              #   stages, transitions TABLE (plain data), limits
+    gates/                 #   report models + pass/fail rules (unit, lint, CRAP, mutation, BDD)
+    agents/                #   roles, per-role context models; prompts/ = role instructions (.md package data)
+    events/                #   every domain event
+  application/             # use cases, sync
+    orchestrator.py        #   the single-queue event loop
+    context_builders/      #   one per agent role (facts only, §2.5)
+    guards/                #   read-only check (.feature, project rules, .frog/)
+    replay.py              #   replay a recorded log through the core
+  ports/driving/           # run_pipeline, replay_run, validate_config, init_project
+  ports/driven/            # one module per driven port (§4.2), snake_case
+  adapters/driving/cli/    # typer: frog's own CLI
+  adapters/driven/         # by PORT, then technology:
+    agent_runner/{<provider>,replay}/            # LLM SDKs live here only
+    command_runner/{asyncio_subprocess,replay}/  # async allowed HERE only
+    config_source/yaml/ (pyyaml, safe_load only)   feature_source/gherkin/ (gherkin-official)
+    project_rules_source/   language_support/python/ (§5)   event_store/jsonl/
+    report_parser/{junit,cucumber_json,crap_json,mutation_json,ruff_json}/  # one per FORMAT
+    workspace/{local,replay}/   clock/{system,replay}/   id_generator/{sequential,replay}/
+    state_machine/transitions/ (Machine, queued=True)   event_bus/pyee/ (sync EventEmitter)
+  adapters/observers/      # EventBus subscribers, display/log only (§3.6):
+    console/ run_log/      #   live terminal output; human-readable .frog/runs/<id>/run.log
+  bootstrap/               # composition root: run-mode vs replay-mode wiring
+tests/
+  unit/                    # mirrors src/coder_frog/domain + application
+  contract/                # one suite per port, run against every adapter
+  replay/                  # determinism / replay invariant
+  e2e/                     # full `frog` runs against fixture projects
+  acceptance/              # pytest-bdd step definitions for specs/features/ (§8)
+  fakes/                   # scripted agents, canned command results (tests only)
+  fixtures/python_sample/  # FROG.yaml, features/, CLAUDE.md, src/, tests/
+specs/features/            # coder-frog's OWN Gherkin specs (human-owned, §8)
+scripts/                   # internal development harness, never shipped (§8)
+.claude/                   # hooks + agent-only settings for the internal harness (§8)
+docs/                      # architecture.md; adr/ (one short record per architectural decision)
 ```
-
-Layout rules:
 
 - **Split the domain by concept** (`spec`, `gates`, `pipeline`, …), not by kind of code. New rules go in the concept they belong to.
-- **The pipeline is data.** Stages and transitions are a plain table in `domain/pipeline/`. The `state_machine/transitions/` adapter builds a `Machine` from it, and the core never imports `transitions`.
-- **Gate rules are domain logic. Parsing is adapter work.** Deciding pass/fail against a threshold lives in `domain/gates/`. Turning tool output into a report lives in `report_parser/`.
-- **Adapter folders are named exactly after their port** (`id_generator/`, not `ids/`), then by technology, so alternatives for the same port sit side by side.
-- **Replay adapters are production code** (`frog replay` is a feature) and live in `src/`. `tests/fakes/` is only for scripted test scenarios.
-- **Report parsers are per format, not per language.** A new language reuses the existing ones when its tools emit a format already supported.
-- **Observers only render.** `adapters/observers/` subscribe to events and never call ports or change state.
-- **Prompts and templates are package data** (`.md` / `.yaml` files inside `src/coder_frog/`), versioned, and bundled into the executable.
+- **The pipeline is data:** a plain table in `domain/pipeline/`. The `state_machine/transitions/` adapter builds a `Machine` from it; the core never imports `transitions`.
+- **Gate rules are domain logic** (`domain/gates/`); **parsing tool output is adapter work** (`report_parser/`).
+- **Adapter folders are named exactly after their port** (`id_generator/`, not `ids/`), then by technology, so alternatives for one port sit side by side.
+- **Replay adapters are production code** in `src/` (`frog replay` is a feature). `tests/fakes/` is only for scripted test scenarios.
+- **Report parsers are per format, not per language.** A new language reuses existing ones when its tools emit a supported format.
+- **Observers only render.** They never call ports or change state.
+- **Prompts and templates are package data** (`.md` / `.yaml` inside `src/coder_frog/`), versioned and bundled into the executable.
 
 ### 4.4 What coder-frog writes in a target project
 
-Everything coder-frog creates in a target project **MUST** go under one directory, `.frog/`, at the workspace root. It never scatters files elsewhere.
+Everything coder-frog creates in a target project **MUST** go under `.frog/` at the workspace root, nowhere else:
 
 ```
 <target-project>/
-  FROG.yaml  CLAUDE.md  features/          # owned by humans
-  .frog/                                   # owned by coder-frog (gitignored by the project)
-    runs/<run-id>/events.jsonl             # the event log (source of truth)
-    runs/<run-id>/run.log                  # human-readable log (§3.6)
-    runs/<run-id>/snapshots/               # read-only file hashes + backups (§2.3, §2.6)
-    reports/                               # command outputs
+  FROG.yaml  CLAUDE.md  features/   # owned by humans
+  .frog/                            # owned by coder-frog (gitignored by the project)
+    runs/<run-id>/events.jsonl      # the event log (source of truth)
+    runs/<run-id>/run.log           # human-readable log (§3.6)
+    runs/<run-id>/snapshots/        # read-only file hashes + backups (§2.3, §2.6)
+    reports/                        # command outputs
 ```
 
-- `<run-id>` comes from the `IdGenerator` port (sequence/content-based, §3.4), never from random UUIDs or the wall clock.
-- Agents **MUST NOT** write inside `.frog/`. It's covered by the same guard as `.feature` files.
+`<run-id>` comes from the `IdGenerator` port (sequence/content-based, §3.4), never random UUIDs or the wall clock. Agents **MUST NOT** write inside `.frog/`; it has the same guard as `.feature` files.
 
 ### 4.5 Rules for adding things
 
-- **New external capability:** first define a port in `ports/driven/`, then an adapter in `adapters/driven/<port_name>/<technology>/`, then wire it in `bootstrap/`.
-- **New third-party library:** may only be imported inside its own adapter package. If no port fits it, design the port first, in domain terms, not library terms.
-- **New agent role:** add the role and its context model in `domain/`, its input builder in `application/`, and its stage (pre-run commands, skip rule, gate, limit) in the pipeline definition. Agent roles **MUST NOT** need changes to `AgentRunner` adapters.
-- **New report format:** add a `ReportParser` adapter that turns the tool's output into the matching domain report model, then refer to it by `format:` in `FROG.yaml`.
-- **New event:** it **MUST** be rendered by the console and `run_log` observers (§3.6). An event the user can't see is a bug.
+- **New external capability:** a port in `ports/driven/`, then an adapter in `adapters/driven/<port_name>/<technology>/`, then wiring in `bootstrap/`.
+- **New third-party library:** imported only inside its own adapter package. If no port fits, design the port first, in domain terms, not library terms.
+- **New agent role:** role and context model in `domain/`, input builder in `application/`, stage (pre-run commands, skip rule, gate, limit) in the pipeline definition. It **MUST NOT** need changes to `AgentRunner` adapters.
+- **New report format:** a `ReportParser` adapter producing the matching domain report, referred to by `format:` in `FROG.yaml`.
+- **New event:** **MUST** be rendered by the console and `run_log` observers (§3.6). An event the user can't see is a bug.
 - **Port signatures** use domain types only. Library types (`transitions.State`, `pyee` objects, `subprocess.CompletedProcess`, `typer.Context`, LLM SDK objects, YAML nodes) **MUST NOT** appear in a port.
-- **Every adapter** for a port **MUST** pass that port's contract test suite in `tests/contract/`.
-- Adapters **MUST NOT** import other adapters. They communicate only through the core.
-
----
+- **Every adapter** **MUST** pass its port's contract suite in `tests/contract/`.
+- Adapters **MUST NOT** import other adapters; they communicate only through the core.
 
 ## 5. Language-agnostic support
 
-The core never contains knowledge specific to one language: no file extensions, tool names, command lines or report quirks.
+The core has no knowledge specific to one language: no file extensions, tool names, command lines or report quirks.
 
-- **Commands come from `FROG.yaml`**, never from code. The harness runs what the project declares.
-- **Report formats are adapters** (`adapters/driven/report_parser/`). They normalize tool output into domain reports (unit results, CRAP scores, surviving mutants, BDD scenario results, lint issues), sorted by file, then line, then ID.
-- **`LanguageSupport` adapters** (`adapters/driven/language_support/<lang>/`) provide what's specific to one language and can't be put in config:
-  - Pinned command environment (e.g. `PYTHONHASHSEED=0` for Python).
-  - Default `FROG.yaml` templates (e.g. for a `frog init` command).
-  - Hints for agent inputs, such as where tests live and the test-naming conventions.
-
-  They **describe**. They never execute. Only `CommandRunner` runs processes.
-
+- **Commands come from `FROG.yaml`**, never from code.
+- **Report formats are adapters** (`adapters/driven/report_parser/`) that normalize tool output into domain reports (unit results, CRAP scores, surviving mutants, BDD scenario results, lint issues), sorted by file, then line, then ID.
+- **`LanguageSupport` adapters** (`adapters/driven/language_support/<lang>/`) provide what's language-specific and can't go in config: the pinned command environment (e.g. `PYTHONHASHSEED=0`), default `FROG.yaml` templates (e.g. for `frog init`) and agent-input hints (where tests live, test-naming conventions). They **describe** and never execute; only `CommandRunner` runs processes.
 ### 5.1 Python: first supported language
 
-`adapters/driven/language_support/python/` plus the report parsers its default toolchain needs. This is the reference implementation every later language is measured against.
+`adapters/driven/language_support/python/` plus the report parsers its default toolchain needs: the reference implementation every later language is measured against.
 
 ### 5.2 Adding a language
 
-Add `adapters/driven/language_support/<lang>/` and any missing report parsers, pass the contract tests, and register them in `bootstrap/`. Adding a language **MUST NOT** require changes to `domain/`, `application/` or `ports/`. If it seems to, the port is incomplete: raise that rather than adding a special case.
-
----
+Add `adapters/driven/language_support/<lang>/` and any missing report parsers, pass the contract tests, and register them in `bootstrap/`. This **MUST NOT** require changes to `domain/`, `application/` or `ports/`. If it seems to, the port is incomplete: raise that rather than adding a special case.
 
 ## 6. Project facts
 
-- coder-frog itself: Python ≥ 3.12, developed with Poetry (`pyproject.toml`, `poetry.lock`; commit the lock file). End users get a standalone executable; the packaging method is still to be decided.
-- Runtime dependencies, each confined to its adapter (§4.1):
-
-  | Library | Adapter |
-  |---|---|
-  | `typer` | `adapters/driving/cli/` |
-  | `pydantic` | allowed in the core (§4.1 exception) |
-  | `transitions` | `adapters/driven/state_machine/transitions/` |
-  | `pyee` | `adapters/driven/event_bus/pyee/` |
-  | `pyyaml` | `adapters/driven/config_source/yaml/`; always `yaml.safe_load`, never `yaml.load` |
-  | `gherkin-official` | `adapters/driven/feature_source/gherkin/` |
-
-  Still to be chosen: the LLM / agent runtime for `AgentRunner`. That depends on whether coder-frog implements the agent's tools itself or uses an existing agent runtime (§2.1 standalone constraint).
-- Dev dependencies (Poetry `dev` group): `pytest`, `ruff`, `mypy`, `import-linter`, `types-pyyaml`. They're installed but not configured yet. Once `src/coder_frog/` exists, import-linter contracts **MUST** enforce §3.1 and §4.1 (core must not import adapters, asyncio or third-party libraries other than pydantic).
+- Python ≥ 3.12, developed with Poetry (`pyproject.toml`, `poetry.lock`; commit the lock file). End users get a standalone executable; the packaging method is still to be decided.
+- Runtime dependencies, each confined to its adapter (§4.1): `typer` (`adapters/driving/cli/`), `pydantic` (allowed in the core, §4.1), `transitions` (`adapters/driven/state_machine/transitions/`), `pyee` (`adapters/driven/event_bus/pyee/`), `pyyaml` (`adapters/driven/config_source/yaml/`; always `yaml.safe_load`, never `yaml.load`), `gherkin-official` (`adapters/driven/feature_source/gherkin/`).
+- Still to choose: the LLM / agent runtime for `AgentRunner`, which depends on whether coder-frog implements the agent's tools itself or uses an existing agent runtime (§2.1).
+- Dev dependencies (Poetry `dev` group): `pytest`, `ruff`, `mypy`, `import-linter`, `types-pyyaml`. The internal harness (§8) adds `pytest-bdd`, `pytest-cov`, `radon` and `mutmut` (in WSL2 on Windows, `scripts/CLAUDE.md` §8.5). All are configured in `pyproject.toml`. The import-linter contracts **MUST** keep enforcing §3.1, §3.4, §4.1 and §4.5: the core imports no adapters, asyncio, threads, sources of nondeterminism or third-party libraries other than pydantic, and adapters don't import each other. Don't weaken a contract to make code pass.
 
 ## 7. Working conventions for Claude
 
-- Before adding code, decide which layer it belongs to. If unsure, ask.
-- Prefer adding a port and adapter over a shortcut import in the core, even for a "quick" change.
-- When touching orchestration, the pipeline or context builders, check the change against §3.5's replay invariant, and add or extend a replay test using the fakes in `tests/fakes/`.
-- Never let an agent's self-report decide a gate or say what files changed. Gates read tool results; changes come from `Workspace.diff`.
-- Never pass one agent's output into another agent's input (§2.5).
+- Decide which layer code belongs to before adding it. If unsure, ask.
+- Prefer a new port and adapter over a shortcut import in the core, even for a "quick" change.
+- When touching orchestration, the pipeline or context builders, check the change against the replay invariant (§3.5) and add or extend a replay test using `tests/fakes/`.
+- Never let an agent's self-report decide a gate or which files changed (§2.4, §4.2); never pass one agent's output into another agent's input (§2.5); never build an agent input without the target project's rules first (§2.6); never add a code path the user can't see (§3.6).
 - Never weaken or bypass the read-only check on `.feature`, project-rules and `.frog/` files (§2.3, §2.6, §4.4). Any code path that lets an agent step continue after one of them changes is a bug.
-- Never build an agent input without the target project's rules placed first (§2.6).
-- Never add a code path that does something the user can't see (§3.6). Every new event needs console and `run_log` rendering.
-- Don't commit or push unless asked.
+- Don't commit or push unless asked. The only exception is the internal harness (§8), which commits each stage it passes and never pushes.
+
+## 8. Internal development harness
+
+Until coder-frog can run its own pipeline, a dev-only harness in `scripts/` drives Coder → Cleaner → Hardener → QA on **this** repository, on the product's principles (§1–§3). It's scaffolding, to be replaced by `frog` running on this repo, and it doesn't change the product: `frog` still writes nothing outside `.frog/` in a target project (§4.4).
+
+- **`scripts/` is outside the product:** standard library only, never shipped, not part of the hexagonal layers (§4). `src/coder_frog/` **MUST NOT** import from it.
+- **`specs/features/*.feature`** are coder-frog's own specifications, owned by humans; `tests/acceptance/` holds the `pytest-bdd` step definitions that bind them. `tests/fixtures/python_sample/features/` is test data, not specification.
+- **Harness agents:** §2–§5 describe the *product* you are building, including `frog`'s own agents and pipeline. Your own write scope, gate, attempt limit and allowed commands are the ones in your task input; they differ from the product defaults in §2.2.
+- **How the harness works** (write scopes, enforcement, commits, mutation testing in WSL, limits and timeouts) is in `scripts/CLAUDE.md` (§8.1–§8.6), for sessions that maintain the harness; setup and running are in `scripts/usage.md`. Harness agents don't receive it.
