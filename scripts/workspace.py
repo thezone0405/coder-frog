@@ -101,7 +101,8 @@ def _excluded(rel: str, exclude: tuple[str, ...]) -> bool:
     return any(rel == e.rstrip("/") or rel.startswith(e.rstrip("/") + "/") for e in exclude)
 
 
-def _ignored_files(root: Path, exclude: tuple[str, ...] = ()) -> dict[str, tuple[int, int]]:
+def ignored_files(root: Path, exclude: tuple[str, ...] = ()) -> dict[str, tuple[int, int]]:
+    """Every git-ignored file outside the tool caches and `exclude`: path -> (size, mtime_ns)."""
     out = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard").stdout
     result: dict[str, tuple[int, int]] = {}
     for rel in sorted(p for p in out.split("\0") if p):
@@ -133,7 +134,7 @@ def snapshot(root: Path, exclude: tuple[str, ...] = ()) -> Snapshot:
     """`exclude`: ignored folders the harness itself writes to meanwhile (its run folder)."""
     return Snapshot(
         dirty={p: _read(root, p) for p in dirty_paths(root)},
-        ignored=_ignored_files(root, exclude),
+        ignored=ignored_files(root, exclude),
         git_internals=_git_internals(root),
     )
 
@@ -142,7 +143,7 @@ def changed_since(root: Path, before: Snapshot, exclude: tuple[str, ...] = ()) -
     files: set[str] = {p for p in dirty_paths(root) if p not in before.dirty}
     files |= {p for p, s in before.dirty.items() if _read(root, p).sha256 != s.sha256}
 
-    now_ignored = _ignored_files(root, exclude)
+    now_ignored = ignored_files(root, exclude)
     ignored = {p for p, s in now_ignored.items() if before.ignored.get(p) != s}
     ignored |= set(before.ignored) - set(now_ignored)  # deleted
 
@@ -191,6 +192,19 @@ def restore(root: Path, paths: list[str], before: Snapshot) -> None:
             git(root, "checkout", "HEAD", "--", rel)
         else:
             target.unlink(missing_ok=True)
+
+
+def remove_files(root: Path, paths: list[str]) -> None:
+    """Delete each of `paths` (repo-relative files), then any folder left empty by it,
+    up to the repository root. Used for git-ignored files a run created: deleting them
+    restores the state the run started from."""
+    for rel in sorted(paths):
+        target = root / rel
+        target.unlink(missing_ok=True)
+        parent = target.parent
+        while parent != root and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
 
 
 def purge_tool_caches(root: Path, keep: tuple[str, ...] = ()) -> None:

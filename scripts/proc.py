@@ -171,6 +171,9 @@ def run(
         timed_out = True
         kill_tree(proc)
         proc.wait()
+    except BaseException:
+        kill_tree(proc)  # interrupted (Ctrl+C): never leave the command running
+        raise
     reader.join(timeout=10)
     return CommandRun(
         argv=argv,

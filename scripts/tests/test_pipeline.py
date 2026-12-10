@@ -105,6 +105,30 @@ def test_the_agents_outcome_doesnt_change_the_decision() -> None:
         assert steps[-1] == p.CheckWorkspace("coder", 1)  # the gate decides, always
 
 
+@pytest.mark.parametrize(
+    "done",
+    [
+        p.AgentDone("could_not_start", detail="could not start: claude not found"),
+        p.AgentDone("crashed", tool_calls=0, detail="crashed in 2s"),
+        p.AgentDone("failed", tool_calls=0, detail="failed, 0 turns in 1s"),
+    ],
+)
+def test_an_agent_that_never_got_going_stops_the_run(done: p.AgentDone) -> None:
+    steps = play([p.PreRunDone(fail("unit")), done], stages=("coder",))
+    assert steps[-1] == p.Fail(
+        "agent_unavailable", "coder", f"coder: the agent never got going ({done.detail})"
+    )
+
+
+@pytest.mark.parametrize(
+    "done",
+    [p.AgentDone("crashed", tool_calls=3), p.AgentDone("timed_out", tool_calls=0)],
+)
+def test_an_agent_that_did_work_is_an_attempt_however_it_ended(done: p.AgentDone) -> None:
+    steps = play([p.PreRunDone(fail("unit")), done], stages=("coder",))
+    assert steps[-1] == p.CheckWorkspace("coder", 1)
+
+
 def test_violation_fails_the_attempt_even_if_the_gate_passes() -> None:
     violation = p.WorkspaceChecked(clean=False, detail="README.md restored")
     steps = play([p.PreRunDone(fail("unit")), *attempt(PASS, violation)], stages=("coder",))

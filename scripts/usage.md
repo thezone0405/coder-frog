@@ -76,7 +76,7 @@ Examples:
 - It can only edit its own folders and run its own listed commands. Anything else is refused as it happens, through Claude Code's permission rules and the guard hook.
 - It can't read other agents' records: their prompts, transcripts and final messages (`.frog-dev/runs/*/agents/`), `events.jsonl` or `run.log`. The gate reports in `.frog-dev/runs/<n>/reports/` stay readable.
 - It can't finish while the unit tests fail (the Stop hook).
-- After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. If its transcript shows it reached another agent's records, the whole attempt is discarded and all its changes reverted (`RunRecordsRead`). Each of these fails the attempt. Changes to git-ignored files or git's own files can't be undone, so they stop the run.
+- After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. If its transcript shows it reached another agent's records, the whole attempt is discarded and all its changes reverted (`RunRecordsRead`). Each of these fails the attempt. Git-ignored files created during the run (say, a test that wrote `.frog/` into the repo) are removed, here and before every gate; one created in `.venv/` or `.claude/`, where it would take effect, also fails the attempt. A change to a git-ignored file that existed before the run, or to git's own files, can't be undone, so it stops the run.
 
 **When QA fails (D8):**
 - QA retries itself when its own work is at fault: lint, an unbound scenario, or an error outside any scenario.
@@ -124,6 +124,9 @@ What an agent *says* is shown and recorded, but it never decides anything and ne
 | `rework_unavailable` | QA failed on behaviour, but the run had no Coder stage. |
 | `unrecoverable_tampering` | An agent changed a git-ignored file or git internals; nothing was restored. Check those files by hand. |
 | `commit_failed` | git refused a commit (e.g. a hook rejected it). The stage's files are left uncommitted; the event says why. |
+| `agent_unavailable` | The agent never got going: it couldn't start, or it crashed or failed before its first tool call (a lost login, a rate limit, Claude Code missing). Fix that and run again. |
+| `error` | The harness itself failed. The `HarnessError` event has the traceback. |
+| `interrupted` | You pressed Ctrl+C. The agent or command that was running was stopped. |
 
 Stages that passed before the failure are already committed on the branch. The failing stage's work is left uncommitted, so you can see exactly what it tried with `git status` and `git diff`. Before the next run, commit or discard it. A new run refuses uncommitted changes outside `specs/features/`.
 

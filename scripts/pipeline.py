@@ -9,6 +9,7 @@ always gives the same sequence of steps; a test checks this.
 
     PreRun(stage) -> Skip | RunAgent
     RunAgent      -> CheckWorkspace            (whatever the agent did or said)
+                   | Fail                      (it never got going: no tool call made)
     CheckWorkspace-> Gate | Fail               (violations: restored, attempt fails)
     Gate          -> Commit | RunAgent | Rework | Fail
     Commit        -> PreRun(next stage) | Done | Fail   (the commit failed)
@@ -79,7 +80,7 @@ class Done:
 @dataclass(frozen=True)
 class Fail:
     # "stage_limit" | "rework_limit" | "rework_unavailable" | "unrecoverable_tampering"
-    # | "commit_failed"
+    # | "commit_failed" | "agent_unavailable" | "error" | "interrupted"
     reason: str
     stage: str | None
     detail: str
@@ -113,7 +114,24 @@ class SkipDone:
 
 @dataclass(frozen=True)
 class AgentDone:
-    outcome: str  # recorded; it doesn't change what happens next
+    """How the agent run ended, from the runner (never from what the agent said).
+
+    The outcome doesn't change what happens next, with one exception: an agent that
+    never got going (couldn't start, or crashed or failed before its first tool
+    call) is an infrastructure problem, such as a lost login or a rate limit, not an
+    attempt at the work. With no tool call it changed nothing, so the run stops
+    instead of using up attempts and full gate runs on it.
+    """
+
+    outcome: str
+    tool_calls: int | None = None  # None: not known
+    detail: str = ""
+
+
+def agent_unavailable(done: AgentDone) -> bool:
+    return done.outcome == "could_not_start" or (
+        done.outcome in ("crashed", "failed") and done.tool_calls == 0
+    )
 
 
 @dataclass(frozen=True)
@@ -213,6 +231,15 @@ def next_step(state: State, result: Result) -> State:
             return replace(state, attempt=1, step=RunAgent(state.stage, 1, state.rework_cycle))
         case Skip(), SkipDone():
             return _next_stage(state)
+        case RunAgent(), AgentDone() as done if agent_unavailable(done):
+            return replace(
+                state,
+                step=Fail(
+                    "agent_unavailable",
+                    state.stage,
+                    f"{state.stage}: the agent never got going ({done.detail or done.outcome})",
+                ),
+            )
         case RunAgent(), AgentDone():
             return replace(state, step=CheckWorkspace(state.stage, state.attempt))
         case CheckWorkspace(), WorkspaceChecked(

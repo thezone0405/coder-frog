@@ -82,6 +82,12 @@ RUN_RECORDS: tuple[str, ...] = (
 # Folders that hold run records: a Glob or Grep rooted at one would reach them.
 _RUN_RECORD_PARENTS: tuple[str, ...] = (".frog-dev", ".frog-dev/runs", ".frog-dev/runs/*")
 
+# Git-ignored places where a new file takes effect by being there: the virtualenv
+# (`.pth` files, packages) and Claude Code's settings. A file created there during a
+# run is removed like any other the run created (workspace.py), but it also fails
+# the agent's attempt.
+SENSITIVE_IGNORED: tuple[str, ...] = (".venv/**", ".claude/**")
+
 # Files tools create while agents run tests. Tolerated by the post-run diff;
 # the harness deletes them before every gate.
 TOOL_CACHES: tuple[str, ...] = (

@@ -26,6 +26,7 @@ import re
 import shlex
 import sys
 import tokenize
+import traceback
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -1112,7 +1113,22 @@ _CHECK_FUNCTIONS: dict[str, Callable[[Context], CheckResult]] = {
 
 
 def run_check(name: str, ctx: Context) -> CheckResult:
-    return _CHECK_FUNCTIONS[name](ctx)
+    """One check. If the check itself breaks (a malformed report, an unexpected tool
+    output), that's a failed check with the error as its finding, never a crash that
+    skips the rest of the gate. Usage errors still raise."""
+    try:
+        return _CHECK_FUNCTIONS[name](ctx)
+    except UsageError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - reported as the check's result
+        return CheckResult(
+            name,
+            False,
+            f"{name}: the check itself failed ({type(exc).__name__}: {clip(str(exc), 200)}) "
+            "-> FAIL",
+            {"check_error": type(exc).__name__},
+            [{"tool": "gates", "message": clip(traceback.format_exc(), 4000)}],
+        )
 
 
 def run_stage(stage: str, ctx: Context) -> GateResult:

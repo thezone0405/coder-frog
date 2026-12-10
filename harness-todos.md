@@ -16,7 +16,7 @@ Progress tracker for the dev-only harness described in `scripts/CLAUDE.md`. Tick
 | D1 | The harness refuses to run on `main`. Each run creates a `frog-dev/<n>` branch and commits there. |
 | D2 | The harness refuses to start with uncommitted changes outside `specs/`. Spec changes are committed first as `docs(spec): …`. |
 | D3 | Every role uses Sonnet. Max turns: Coder 30, Cleaner 25, Hardener 20, QA 20. |
-| D4 | Iteration limits: Coder 7, Cleaner 5, Hardener 5, QA 5, QA rework cycles 5. A limit counts agent runs in total; an agent failure, timeout or tamper attempt uses up one. Stage counters reset on each rework cycle. |
+| D4 | Iteration limits: Coder 7, Cleaner 5, Hardener 5, QA 5, QA rework cycles 5. A limit counts agent runs in total; an agent failure, timeout or tamper attempt uses up one. Stage counters reset on each rework cycle. Amended 2026-12-10: an agent that never got going (couldn't start, or crashed or failed before its first tool call: a lost login, a rate limit) stops the run instead (`agent_unavailable`). |
 | D5 | Record everything, but no `replay` command for the internal harness. Replay is a product feature of `frog`. |
 | D6 | Timeouts detect a stuck agent, not a slow one: an idle timeout, a separate limit per tool call, and a generous overall limit. Full mutation runs are done by the harness, outside any agent. See "Timeouts" below. |
 | D7 | Mutation gate scope is set by `--mutation-scope full\|changed`, default `full` (the whole `src/coder_frog/` package). `changed` mutates only the source files changed since the run's base commit, the point where its `frog-dev/<n>` branch started. |
@@ -116,7 +116,10 @@ Batch 2, done (scan of 2026-12-10, H1 and H2):
 - [x] H2: the core's purity is checked (`code_rules.find_core_violations`): imports from an allowlist only (pure standard library, pydantic, the package), no `datetime.now()`/`date.today()`, `open`, `print`, `exec`/`eval`/`__import__`. import-linter's contracts also forbid `os`, `pathlib`, `shutil`, `glob`, `tempfile`, `io`, `importlib`, `click`, `rich` and `shellingham` in the core. Shown in a scratch project: `datetime.now()`, `os.environ` and `importlib.import_module("subprocess")` in the domain passed import-linter before.
 
 Still open:
-- [ ] Batch 2: agent infrastructure failures (could not start, crashed with no turns) end the run (`Fail("error")`) instead of using up attempts and full gate runs; unhandled exceptions record `RunFailed` and the summary; report-parsing errors become failed checks; `--feature` narrows the QA gate or is refused with QA.
+- [x] M2: git-ignored files created during the run are removed (after each agent and before each gate) instead of stopping the run; in `.venv/` or `.claude/` they also fail the attempt (`policy.SENSITIVE_IGNORED`). Only a change to an ignored file that existed at run start is unrecoverable.
+- [x] M3: an agent that never got going (couldn't start, or crashed or failed with no tool call) stops the run (`agent_unavailable`) instead of using up attempts and full gate runs (D4 amended).
+- [x] M4: an exception or Ctrl+C in the harness records `HarnessError` (with the traceback), `RunFailed` (`error` / `interrupted`) and the summary; the agent's and commands' process trees are killed on interrupt; a check that breaks (`gates.run_check`) is a failed check with the traceback as its finding.
+- [ ] `--feature` narrows the QA gate, or is refused when QA is in the run (L7).
 - [ ] Batch 3: check protected files, read-only files and git internals after every gate too (gates run agent-written tests), compared with the run's base, not the last snapshot; decide on committing without repository hooks. (Rejecting pytest hooks: done, H1 above.)
 - [ ] Agent-written code runs unsandboxed (tests can read run records, write outside the repo, use the network). Needs a sandbox; moving run records outside the workspace is a partial step.
 

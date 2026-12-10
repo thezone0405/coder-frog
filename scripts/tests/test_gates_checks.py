@@ -616,3 +616,26 @@ def test_mutation_changed_scope_only_mutates_changed_files(sample_project: Build
 
 def test_proc_is_windows_flag_matches_platform() -> None:
     assert (os.name == "nt") == proc.IS_WINDOWS
+
+
+# --- a check that breaks -------------------------------------------------------------
+
+
+def test_a_check_that_breaks_is_a_failed_check(
+    sample_project: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(ctx: gates.Context) -> gates.CheckResult:
+        raise ValueError("malformed report")
+
+    monkeypatch.setitem(gates._CHECK_FUNCTIONS, "unit", broken)
+    result = gates.run_check("unit", ctx_for(sample_project()))
+    assert not result.passed
+    assert result.figures == {"check_error": "ValueError"}
+    assert "the check itself failed (ValueError: malformed report)" in result.summary
+    assert "Traceback" in result.findings[0]["message"]
+
+
+def test_usage_errors_still_raise(sample_project: Build) -> None:
+    ctx = ctx_for(sample_project(), mutation_scope="changed")  # no --base
+    with pytest.raises(gates.UsageError):
+        gates.run_check("mutation", ctx)

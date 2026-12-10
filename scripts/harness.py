@@ -24,7 +24,8 @@ import dataclasses
 import datetime as dt
 import json
 import sys
-from collections.abc import Callable, Sequence
+import traceback
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -249,6 +250,10 @@ class Harness:
         self.records: dict[str, StageRecord] = {}
         self.cost_usd = 0.0
         self.rec: Recorder | None = None
+        # Git-ignored files at the start of the run. A change to one of these can't be
+        # undone; any other ignored file was created during the run and is removed.
+        self.baseline_ignored: frozenset[str] = frozenset()
+        self.current_stage: str | None = None
 
     @property
     def r(self) -> Recorder:
@@ -270,8 +275,24 @@ class Harness:
         self.rec = Recorder(run_dir, self.printer)
         try:
             return self._run(spec_changes)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - recorded, never swallowed
+            return self._crashed(exc)
         finally:
             self.r.close()
+
+    def _crashed(self, exc: BaseException) -> int:
+        """The harness itself failed or was interrupted: record why, with the traceback,
+        and end the run like any other failure (RunFailed, summary, exit 1)."""
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        detail = "interrupted (Ctrl+C)" if interrupted else f"{type(exc).__name__}: {exc}"
+        self.r.event(
+            "HarnessError",
+            f"harness {'interrupted' if interrupted else 'error'}: {detail}",
+            stage=self.current_stage,
+            traceback=traceback.format_exc(),
+        )
+        reason = "interrupted" if interrupted else "error"
+        return self._finish(pipeline.Fail(reason, self.current_stage, detail))
 
     def _run(self, spec_changes: list[str]) -> int:
         branch = f"{cfg.RUN_BRANCH_PREFIX}{self.run_number}"
@@ -342,9 +363,13 @@ class Harness:
             features=[f.path for f in self.features],
         )
         workspace.purge_tool_caches(self.root)  # mutants/ too: a run starts clean
+        self.baseline_ignored = frozenset(
+            workspace.ignored_files(self.root, exclude=(self.run_rel,))
+        )
 
         state = pipeline.start(self.opts.stages, self.opts.limits)
         while not isinstance(state.step, pipeline.Done | pipeline.Fail):
+            self.current_stage = state.stage
             self.r.event("Step", f"-- {self._describe(state.step)}", step=step_record(state.step))
             result = self._execute(state.step)
             self.r.event(
@@ -384,7 +409,25 @@ class Harness:
         raise ValueError(f"no executor for {step}")
 
     def _purge(self) -> None:
+        """Before every gate: tool caches (mutants/ kept) and the git-ignored files the
+        run created (e.g. a test that wrote `.frog/` into the repo), so each gate starts
+        from the same state."""
         workspace.purge_tool_caches(self.root, keep=("mutants",))
+        created = self._created_ignored(workspace.ignored_files(self.root, exclude=(self.run_rel,)))
+        if created:
+            workspace.remove_files(self.root, created)
+            self.r.event(
+                "CreatedFilesRemoved",
+                f"removed {len(created)} git-ignored file(s) created during the run, so the "
+                f"gate starts clean: {', '.join(created)}",
+                stage=self.current_stage,
+                files=created,
+                sensitive=[],
+            )
+
+    def _created_ignored(self, paths: Iterable[str]) -> list[str]:
+        """The git-ignored `paths` that didn't exist when the run started."""
+        return sorted(p for p in paths if p not in self.baseline_ignored)
 
     def _run_gate(self, stage: str, kind: str) -> gates.GateResult:
         self._purge()
@@ -488,6 +531,7 @@ class Harness:
             on_event=lambda line: self.r.show(f"  | {line}"),
         )
         self.cost_usd += run.cost_usd or 0.0
+        tool_calls = sum(run.tool_calls.values())
         self.r.event(
             "AgentFinished",
             f"{stage}: agent {run.status()}"
@@ -499,8 +543,9 @@ class Harness:
             cost_usd=run.cost_usd,
             said=run.said,  # recorded and shown; never decides anything, never passed on
             claimed_edits=run.claimed_edits,
+            tool_calls=tool_calls,
         )
-        return pipeline.AgentDone(run.outcome)
+        return pipeline.AgentDone(run.outcome, tool_calls=tool_calls, detail=run.status())
 
     def _check_workspace(self, stage: str) -> pipeline.Result:
         assert self.read_only is not None
@@ -508,18 +553,32 @@ class Harness:
         role = policy.ROLES[stage]
         changes = workspace.changed_since(self.root, self.attempt_snapshot, exclude=(self.run_rel,))
         problems: list[str] = []
-        if changes.tampered_unrecoverably:
-            detail = "changed and can't be restored: " + ", ".join(
-                changes.ignored + changes.git_internals
-            )
+        created = self._created_ignored(changes.ignored)
+        existing = [p for p in changes.ignored if p not in created]
+        if existing or changes.git_internals:
+            detail = "changed and can't be restored: " + ", ".join(existing + changes.git_internals)
             self.r.event(
                 "UnrecoverableChange",
                 f"{stage}: {detail}",
                 stage=stage,
-                ignored=changes.ignored,
+                ignored=existing,
                 git_internals=changes.git_internals,
             )
             return pipeline.WorkspaceChecked(clean=False, unrecoverable=True, detail=detail)
+        if created:
+            # Created during the run, so deleting them restores the run's starting state.
+            workspace.remove_files(self.root, [p for p in created if (self.root / p).exists()])
+            sensitive = [p for p in created if policy.matches_any(p, policy.SENSITIVE_IGNORED)]
+            self.r.event(
+                "CreatedFilesRemoved",
+                f"{stage}: removed git-ignored file(s) created during the run: {', '.join(created)}"
+                + (f" (where they take effect: {', '.join(sensitive)})" if sensitive else ""),
+                stage=stage,
+                files=created,
+                sensitive=sensitive,
+            )
+            if sensitive:
+                problems.append("created files in the virtualenv or Claude Code's settings")
 
         tampered = self.read_only.changed(self.root)
         if tampered:
