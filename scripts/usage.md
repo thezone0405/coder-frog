@@ -70,12 +70,13 @@ Examples:
 | Coder | lint, unit | ruff check, ruff format, mypy strict and import-linter are clean, with no suppression comments, pytest hooks or core-rule breaches (`scripts/code_rules.py`); all unit tests pass (at least one runs, none skipped or xfailed) |
 | Cleaner | lint, crap, coverage, unit | as above, plus every function's CRAP ≤ 7 and 100% line and branch coverage |
 | Hardener | lint, mutation, unit | as above, plus no surviving or unresolved mutant |
-| QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing, and the tests in `tests/e2e/` passing |
+| QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing (and failing when the product is hidden: steps must drive it), and the tests in `tests/e2e/` passing |
 
 **Guards around every agent:**
 - It can only edit its own folders and run its own listed commands. Anything else is refused as it happens, through Claude Code's permission rules and the guard hook.
 - It can't read other agents' records: their prompts, transcripts and final messages (`.frog-dev/runs/*/agents/`), `events.jsonl` or `run.log`. The gate reports in `.frog-dev/runs/<n>/reports/` stay readable.
 - It can't finish while the unit tests fail (the Stop hook).
+- Gates run the agents' tests, so every gate is checked the same way: files the tests changed while it ran are reverted (read-only ones restored) and the gate fails with a `workspace` check that lists them; a change that can't be undone (git internals, a git-ignored file from before the run) stops the run.
 - After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. If its transcript shows it reached another agent's records, the whole attempt is discarded and all its changes reverted (`RunRecordsRead`). Each of these fails the attempt. Git-ignored files created during the run (say, a test that wrote `.frog/` into the repo) are removed, here and before every gate; one created in `.venv/` or `.claude/`, where it would take effect, also fails the attempt. A change to a git-ignored file that existed before the run, or to git's own files, can't be undone, so it stops the run.
 
 **When QA fails (D8):**

@@ -7,11 +7,11 @@ randomness and never sees what an agent said: results carry tool facts only
 carries out each step and feeds its result back. The same sequence of results
 always gives the same sequence of steps; a test checks this.
 
-    PreRun(stage) -> Skip | RunAgent
+    PreRun(stage) -> Skip | RunAgent | Fail    (Fail: the tests changed what can't be restored)
     RunAgent      -> CheckWorkspace            (whatever the agent did or said)
                    | Fail                      (it never got going: no tool call made)
     CheckWorkspace-> Gate | Fail               (violations: restored, attempt fails)
-    Gate          -> Commit | RunAgent | Rework | Fail
+    Gate          -> Commit | RunAgent | Rework | Fail   (Fail also as for PreRun)
     Commit        -> PreRun(next stage) | Done | Fail   (the commit failed)
     Skip          -> PreRun(next stage) | Done
     Rework        -> PreRun("coder")           (QA failed on behaviour)
@@ -100,6 +100,10 @@ class GateFacts:
     bdd_failing: int = 0  # scenarios bound to a test that fail
     bdd_unbound: int = 0  # scenarios no test binds
     bdd_other: int = 0  # renamed scenarios, collection errors, ...
+    # The tests changed files while the gate ran that can't be restored (git internals,
+    # ignored files that existed at run start): the run stops.
+    unrecoverable: bool = False
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -196,7 +200,12 @@ def qa_owns(gate: GateFacts) -> bool:
     """A failed QA gate that QA itself must fix: its own lint, unbound scenarios,
     or errors outside any scenario. Bound scenarios that fail, or failing unit
     tests, are the product's behaviour: that's rework for the Coder."""
-    return "lint" in gate.failed_checks or gate.bdd_unbound > 0 or gate.bdd_other > 0
+    return (
+        "lint" in gate.failed_checks
+        or "workspace" in gate.failed_checks  # tests wrote into the repo while the gate ran
+        or gate.bdd_unbound > 0
+        or gate.bdd_other > 0
+    )
 
 
 def _next_stage(state: State) -> State:
@@ -225,6 +234,8 @@ def next_step(state: State, result: Result) -> State:
     """The state after `result`, whose `step` is what to do next."""
     step = state.step
     match step, result:
+        case PreRun() | Gate(), PreRunDone(gate=gate) | GateDone(gate=gate) if gate.unrecoverable:
+            return replace(state, step=Fail("unrecoverable_tampering", state.stage, gate.detail))
         case PreRun(), PreRunDone(gate=gate):
             if state.stage in SKIPPABLE and gate.passed:
                 return replace(state, step=Skip(state.stage, "the pre-run already passes the gate"))

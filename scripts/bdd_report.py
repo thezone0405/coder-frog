@@ -24,6 +24,7 @@ from typing import Any
 
 UNBOUND = "not bound to a test"
 NOT_IN_FEATURES = "not in the feature files"
+PASSES_WITHOUT_PRODUCT = "passes with the product hidden"
 TRACEBACK_MAX = 4000
 
 _SCENARIO = re.compile(r"^\s*(?:Scenario Outline|Scenario Template|Scenario|Example):\s*(.*?)\s*$")
@@ -335,6 +336,40 @@ def report(
         "scenarios": scenarios,
         "otherProblems": other,
     }
+
+
+def passed_scenarios(runs: dict[tuple[str, str], list[Run]]) -> set[tuple[str, str]]:
+    """(feature, scenario) whose every run passed."""
+    return {key for key, rs in runs.items() if rs and all(r.status == "passed" for r in rs)}
+
+
+def mark_passing_without_product(
+    full: dict[str, Any], hidden_passed: set[tuple[str, str]]
+) -> dict[str, Any]:
+    """The report with every scenario that passed in the normal run *and* with the
+    product hidden added to `otherProblems`: its steps never reach the product, so its
+    passing proves nothing. Returns a new report; the input is left as it is."""
+    vacuous = [
+        s
+        for s in full["scenarios"]
+        if s["status"] == "passed" and (s["feature"], s["scenario"]) in hidden_passed
+    ]
+    other = list(full["otherProblems"]) + [
+        {
+            "feature": s["featurePath"],
+            "scenario": s["scenario"],
+            "line": s["line"],
+            "status": PASSES_WITHOUT_PRODUCT,
+            "error": (
+                "this scenario also passed with the product hidden (importing it fails), so "
+                "its steps never exercise it; make them drive the real product"
+            ),
+            "tests": [r["test"] for r in s["runs"]],
+        }
+        for s in vacuous
+    ]
+    summary = {**full["summary"], "otherProblems": len(other), "passesWithoutProduct": len(vacuous)}
+    return {**full, "summary": summary, "otherProblems": other}
 
 
 def findings(full: dict[str, Any]) -> list[dict[str, Any]]:

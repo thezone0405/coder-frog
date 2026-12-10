@@ -144,6 +144,30 @@ def test_unrecoverable_tampering_stops_the_run() -> None:
     assert steps[-1] == p.Fail("unrecoverable_tampering", "coder", ".git/hooks/pre-commit changed")
 
 
+@pytest.mark.parametrize("where", ["pre-run", "gate"])
+def test_tests_changing_what_cant_be_restored_stop_the_run(where: str) -> None:
+    bad = p.GateFacts(
+        passed=False,
+        failed_checks=("workspace",),
+        unrecoverable=True,
+        detail="workspace: .git/hooks/post-commit changed",
+    )
+    results: list[p.Result] = (
+        [p.PreRunDone(bad)] if where == "pre-run" else [p.PreRunDone(fail("unit")), AGENT, CLEAN]
+    )
+    if where == "gate":
+        results.append(p.GateDone(bad))
+    steps = play(results, stages=("coder",))
+    assert steps[-1] == p.Fail(
+        "unrecoverable_tampering", "coder", "workspace: .git/hooks/post-commit changed"
+    )
+
+
+def test_tests_writing_into_the_repo_during_the_qa_gate_are_qas_to_fix() -> None:
+    assert p.qa_owns(fail("workspace"))
+    assert not p.qa_owns(fail("bdd", bdd_failing=1))
+
+
 def test_a_failed_commit_stops_the_run() -> None:
     failed = p.CommitDone(ok=False, detail="coder: commit failed: hook rejected it")
     steps = play([p.PreRunDone(fail("unit")), *attempt(PASS), failed])

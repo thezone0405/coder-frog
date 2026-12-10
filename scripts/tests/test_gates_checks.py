@@ -435,6 +435,56 @@ def test_bdd_passes_when_every_scenario_is_bound(sample_project: Build) -> None:
     assert result.figures["passed"] == 2
 
 
+VACUOUS_STEPS = """\
+from pytest_bdd import given, parsers, scenarios, then
+
+scenarios("classify.feature")
+
+
+@given(parsers.parse("the number {n:d}"), target_fixture="number")
+def number(n: int) -> int:
+    return n
+
+
+@then(parsers.parse('it is "{label}"'))
+def it_is(number: int, label: str) -> None:
+    assert label  # never asks the product
+"""
+
+
+def test_scenarios_that_pass_without_the_product_fail_the_gate(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "tests/acceptance/test_classify.py": VACUOUS_STEPS,
+        }
+    )
+    result = gates.check_bdd(ctx_for(root))
+    assert not result.passed
+    assert result.figures["passed"] == 2  # they do pass...
+    assert result.figures["passes_without_product"] == 2  # ...with the product hidden too
+    assert result.figures["other_problems"] == 2  # QA's own problem to fix
+    hidden = [f for f in result.findings if f.get("status") == "passes with the product hidden"]
+    assert [f["scenario"] for f in hidden] == ["Negative numbers", "Zero"]
+    assert len(result.commands) == 2  # the normal run and the hidden one
+
+
+def test_scenarios_that_drive_the_product_pass_the_hidden_run_check(
+    sample_project: Build,
+) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "tests/acceptance/test_classify.py": STEPS.format(extra=ZERO_BOUND),
+        }
+    )
+    result = gates.check_bdd(ctx_for(root))
+    assert result.passed, result.summary + str(result.findings)
+    assert result.figures["passes_without_product"] == 0
+    hidden_run = result.commands[1]
+    assert any(a.startswith("pythonpath=") and " " not in a for a in hidden_run.argv)
+
+
 def test_bdd_gate_runs_the_e2e_tests_too(sample_project: Build) -> None:
     root = sample_project(
         {

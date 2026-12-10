@@ -120,7 +120,10 @@ Still open:
 - [x] M3: an agent that never got going (couldn't start, or crashed or failed with no tool call) stops the run (`agent_unavailable`) instead of using up attempts and full gate runs (D4 amended).
 - [x] M4: an exception or Ctrl+C in the harness records `HarnessError` (with the traceback), `RunFailed` (`error` / `interrupted`) and the summary; the agent's and commands' process trees are killed on interrupt; a check that breaks (`gates.run_check`) is a failed check with the traceback as its finding.
 - [ ] `--feature` narrows the QA gate, or is refused when QA is in the run (L7).
-- [ ] Batch 3: check protected files, read-only files and git internals after every gate too (gates run agent-written tests), compared with the run's base, not the last snapshot; decide on committing without repository hooks. (Rejecting pytest hooks: done, H1 above.)
+- [x] M1: every pre-run and gate is checked like an agent's work (gates run agent-written tests): changed files reverted, read-only files restored, a failing `workspace` check added to the gate (QA's to fix in the QA gate); git internals or a pre-existing ignored file changed stops the run. Read-only files are compared with their state at run start.
+- [x] M5: the QA gate re-runs the acceptance tests with the product hidden (a stub `coder_frog` that fails to import, first on pytest's `pythonpath` and on `PYTHONPATH` for subprocesses); a scenario that still passes is one of QA's own problems (`passes with the product hidden`).
+- [ ] Commit without repository hooks (`core.hooksPath`): not done. Git internals are now checked after every agent and gate, so a planted hook stops the run before any commit. Revisit if hooks outside the run become a concern.
+- [ ] M6: a timed-out mutmut may keep running inside WSL: `timeout -k` around it, and `pkill` before each harness mutation run (verify with a real WSL run first).
 - [ ] Agent-written code runs unsandboxed (tests can read run records, write outside the repo, use the network). Needs a sandbox; moving run records outside the workspace is a partial step.
 
 ## F. Inputs and setup

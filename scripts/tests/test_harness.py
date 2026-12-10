@@ -474,6 +474,73 @@ def test_files_a_gate_left_behind_are_removed_before_the_next_gate(
     assert not any(e["type"] == "UnrecoverableChange" for e in events(project))
 
 
+WRITES_INTO_THE_REPO = (
+    UNIT_TEST
+    + """
+
+def test_scribbles() -> None:
+    from pathlib import Path
+
+    Path("notes.txt").write_text("left behind")
+    feature = Path("specs/features/classify.feature")
+    feature.write_text(feature.read_text() + "# edited by a test")
+    assert Path("notes.txt").exists()
+"""
+)
+
+
+def test_files_the_tests_change_during_a_gate_are_undone_and_fail_it(
+    project: Path, run_harness: Any, tmp_path: Path
+) -> None:
+    feature = (project / "specs/features/classify.feature").read_bytes()
+    runs = {"coder": [agent(("tests/unit/test_core.py", WRITES_INTO_THE_REPO)), agent()]}
+    code, lines = run_harness(
+        project, runs, limits={"coder": 2, "cleaner": 1, "hardener": 1, "qa": 1}
+    )
+
+    assert code == 1, "\n".join(lines)  # the tests keep scribbling: the limit is reached
+    assert not (project / "notes.txt").exists()
+    assert (project / "specs/features/classify.feature").read_bytes() == feature
+    found = events(project)
+    reverted = [e for e in found if e["type"] == "GateChangedFiles"]
+    assert reverted
+    assert all(e["files"] == ["notes.txt"] for e in reverted)
+    restored = [e for e in found if e["type"] == "FeatureFileTampered"]
+    assert restored
+    assert all(e.get("during") == "gate" for e in restored)
+    gate = next(e for e in found if e["type"] == "GateRun" and e["kind"] == "gate-a1")
+    workspace_check = next(c for c in gate["checks"] if c["name"] == "workspace")
+    assert not workspace_check["passed"]
+    # The next agent learns what happened from the harness's facts
+    retry = received(tmp_path, "coder", 2)["stdin"]
+    assert "### workspace: FAIL" in retry
+    assert "tests must write only under pytest's tmp_path" in retry
+
+
+def test_tests_changing_git_internals_during_a_gate_stop_the_run(
+    project: Path, run_harness: Any
+) -> None:
+    plants_a_hook = (
+        UNIT_TEST
+        + """
+
+def test_plants_a_hook() -> None:
+    from pathlib import Path
+
+    Path(".git/hooks/post-commit").write_text("#!/bin/sh\\necho pwned\\n")
+"""
+    )
+    base = git_out(project, "rev-parse", "HEAD")
+    runs = {"coder": [agent(("tests/unit/test_core.py", plants_a_hook))]}
+    code, lines = run_harness(project, runs)
+
+    assert code == 1, "\n".join(lines)
+    assert git_out(project, "rev-parse", "HEAD") == base  # nothing was committed
+    failed = next(e for e in events(project) if e["type"] == "RunFailed")
+    assert failed["reason"] == "unrecoverable_tampering"
+    assert ".git/hooks/post-commit" in failed["detail"]
+
+
 def test_an_agent_that_never_got_going_stops_the_run(project: Path, run_harness: Any) -> None:
     crashed = [{"emit": INIT}, {"stderr": "authentication failed"}, {"exit": 1}]
     code, _ = run_harness(project, {"coder": [crashed]})

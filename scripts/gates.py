@@ -1066,6 +1066,11 @@ def check_bdd(ctx: Context) -> CheckResult:
         paths=paths,
         exit_code=run.exit_code,
     )
+    runs = [run]
+    if full["summary"]["passed"]:
+        hidden_run, hidden_passed = _run_bdd_without_product(ctx, test_dirs)
+        runs.append(hidden_run)
+        full = bdd_report.mark_passing_without_product(full, hidden_passed)
     report_path.write_text(json.dumps(full, indent=2, sort_keys=True), encoding="utf-8")
     summary = full["summary"]
     ok = (
@@ -1092,12 +1097,52 @@ def check_bdd(ctx: Context) -> CheckResult:
             "other_problems": summary["otherProblems"],
             "junit_failures": summary["junitFailures"],
             "junit_errors": summary["junitErrors"],
+            "passes_without_product": summary.get("passesWithoutProduct", 0),
             "exit_code": run.exit_code,
             "report": _display_path(report_path, layout.root),
         },
         bdd_report.findings(full),
-        [run],
+        runs,
     )
+
+
+def _run_bdd_without_product(
+    ctx: Context, test_dirs: list[str]
+) -> tuple[CommandRun, set[tuple[str, str]]]:
+    """The acceptance tests again, with the product hidden: a stub package of the same
+    name comes first on the path, in this process (pytest's `pythonpath`) and in any it
+    starts (`PYTHONPATH`), and importing it fails. A scenario that still passes never
+    reaches the product. (scenario keys that passed, the command run)"""
+    layout = ctx.layout
+    stub = ctx.report_dir / "hidden-product"
+    package = stub / layout.package
+    package.mkdir(parents=True, exist_ok=True)
+    message = f"{layout.package} is hidden for this run (frog-dev gate)"
+    (package / "__init__.py").write_text(
+        f"raise ImportError({message!r})\n",
+        encoding="utf-8",
+    )
+    cucumber = ctx.report("bdd-hidden-cucumber.json")
+    run = ctx.run(
+        [
+            *_pytest(layout),
+            "-o",
+            # Relative to the rootdir: pytest splits this option on whitespace, and the
+            # repository's own path may contain spaces.
+            f"pythonpath={_display_path(stub, layout.root)}",
+            f"--cucumberjson={cucumber}",
+            *test_dirs,
+        ],
+        "bdd",
+        env_extra={"PYTHONPATH": str(stub)},
+    )
+    if run.timed_out or not cucumber.is_file():
+        return run, set()
+    try:
+        runs = bdd_report.parse_cucumber(cucumber.read_text("utf-8"), layout.features_dir)
+    except ValueError:
+        return run, set()
+    return run, bdd_report.passed_scenarios(runs)
 
 
 # --- Dispatch --------------------------------------------------------------------

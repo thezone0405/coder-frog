@@ -221,12 +221,18 @@ class StageRecord:
 def gate_facts(result: gates.GateResult) -> pipeline.GateFacts:
     bdd = next((c for c in result.checks if c.name == "bdd"), None)
     figures = bdd.figures if bdd is not None else {}
+    workspace_check = next((c for c in result.checks if c.name == "workspace"), None)
+    unrecoverable = workspace_check is not None and bool(
+        workspace_check.figures.get("unrecoverable")
+    )
     return pipeline.GateFacts(
         passed=result.passed,
         failed_checks=tuple(c.name for c in result.checks if not c.passed),
         bdd_failing=int(figures.get("failing", 0)),
         bdd_unbound=int(figures.get("unbound", 0)),
         bdd_other=int(figures.get("other_problems", 0)),
+        unrecoverable=unrecoverable,
+        detail=workspace_check.summary if unrecoverable and workspace_check else "",
     )
 
 
@@ -322,6 +328,9 @@ class Harness:
         self.base = workspace.git(self.root, "rev-parse", "HEAD").stdout.strip()
         self.rules, self.missing_rules = agent_input.load_project_rules(self.root)
         self.features = agent_input.load_features(self.opts.layout, self.opts.features)
+        # Read-only files as the run found them (after the spec commit): every agent and
+        # every gate is checked against this, never against a later state.
+        self.read_only = ReadOnlyFiles.capture(self.root)
         self.records = {
             s: StageRecord(s) for s in pipeline.start(self.opts.stages, self.opts.limits).stages
         }
@@ -431,6 +440,7 @@ class Harness:
 
     def _run_gate(self, stage: str, kind: str) -> gates.GateResult:
         self._purge()
+        before = workspace.snapshot(self.root, exclude=(self.run_rel,))
         report_dir = self.root / self.run_rel / "reports" / f"{self.r.seq + 1:04d}-{stage}-{kind}"
         ctx = gates.Context(
             layout=self.opts.layout,
@@ -440,6 +450,10 @@ class Harness:
             on_event=lambda line: self.r.show(f"    {line}"),
         )
         result = gates.run_stage(stage, ctx)
+        # A gate runs the agents' tests: whatever they changed is checked like an agent's work.
+        after = self._check_after_gate(stage, before)
+        if after is not None:
+            result = gates.GateResult(result.stage, [*result.checks, after])
         report_dir.mkdir(parents=True, exist_ok=True)
         (report_dir / "gate.json").write_text(
             json.dumps(result.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
@@ -459,6 +473,96 @@ class Harness:
         for check in result.checks:
             self.r.show(f"    {check.summary}")
         return result
+
+    def _check_after_gate(self, stage: str, before: workspace.Snapshot) -> gates.CheckResult | None:
+        """What the tests changed while a gate ran, undone where it can be.
+
+        Returns a failing `workspace` check (added to the gate's result, so the gate
+        fails and the next agent sees what was undone), or None if nothing changed.
+        Git-ignored files the run created are removed without failing anything, as
+        after an agent (M2).
+        """
+        assert self.read_only is not None
+        changes = workspace.changed_since(self.root, before, exclude=(self.run_rel,))
+        created = self._created_ignored(changes.ignored)
+        existing = [p for p in changes.ignored if p not in created]
+        if existing or changes.git_internals:
+            files = existing + changes.git_internals
+            detail = (
+                f"{stage}: the tests changed file(s) that can't be restored while the gate ran: "
+                + ", ".join(files)
+            )
+            self.r.event(
+                "UnrecoverableChange",
+                detail,
+                stage=stage,
+                ignored=existing,
+                git_internals=changes.git_internals,
+                during="gate",
+            )
+            return gates.CheckResult(
+                "workspace",
+                False,
+                f"workspace: {detail} -> FAIL",
+                {"unrecoverable": True, "files": files},
+                [
+                    {"file": f, "message": "changed while the gate ran; can't be restored"}
+                    for f in files
+                ],
+            )
+        if created:
+            workspace.remove_files(self.root, [p for p in created if (self.root / p).exists()])
+            self.r.event(
+                "CreatedFilesRemoved",
+                f"{stage}: removed git-ignored file(s) the tests created while the gate ran: "
+                + ", ".join(created),
+                stage=stage,
+                files=created,
+                sensitive=[],
+                during="gate",
+            )
+        read_only = self.read_only.changed(self.root)
+        if read_only:
+            self.read_only.restore(self.root, read_only)
+            self.r.event(
+                "FeatureFileTampered",
+                f"{stage}: the tests changed read-only file(s) while the gate ran, restored: "
+                + ", ".join(read_only),
+                stage=stage,
+                files=read_only,
+                during="gate",
+            )
+        reverted = [p for p in changes.files if p not in read_only]
+        if reverted:
+            workspace.restore(self.root, reverted, before)
+            self.r.event(
+                "GateChangedFiles",
+                f"{stage}: the tests changed file(s) while the gate ran, reverted: "
+                + ", ".join(reverted),
+                stage=stage,
+                files=reverted,
+            )
+        if not (read_only or reverted):
+            return None
+        findings = [
+            {"file": p, "message": "read-only; the tests changed it while the gate ran (restored)"}
+            for p in read_only
+        ] + [
+            {
+                "file": p,
+                "message": "the tests changed it while the gate ran (reverted); tests must "
+                "write only under pytest's tmp_path",
+            }
+            for p in reverted
+        ]
+        return gates.CheckResult(
+            "workspace",
+            False,
+            f"workspace: the tests changed {len(read_only) + len(reverted)} file(s) while the "
+            "gate ran, now undone -> FAIL",
+            {"reverted": reverted, "read_only_restored": read_only},
+            findings,
+        )
 
     def _pre_run(self, stage: str) -> pipeline.Result:
         if stage == "hardener":
@@ -520,7 +624,6 @@ class Harness:
             input_sha256=built.sha256(),
             input_file=(agent_dir / "input.json").relative_to(self.root).as_posix(),
         )
-        self.read_only = ReadOnlyFiles.capture(self.root)
         self.attempt_snapshot = workspace.snapshot(self.root, exclude=(self.run_rel,))
         run = agent_runner.run_agent(
             policy.ROLES[stage],

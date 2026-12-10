@@ -230,3 +230,35 @@ def test_report_is_deterministic() -> None:
         exit_code=1,
     )
     assert json.dumps(again, sort_keys=True) == json.dumps(_report(), sort_keys=True)
+
+
+def test_scenarios_passing_without_the_product_become_other_problems() -> None:
+    full = {
+        "summary": {"scenarios": 2, "passed": 2, "otherProblems": 0},
+        "scenarios": [
+            {
+                "feature": "a.feature",
+                "featurePath": "specs/features/a.feature",
+                "scenario": "One",
+                "line": 2,
+                "status": "passed",
+                "runs": [{"test": "tests/acceptance/test_a.py::test_one"}],
+            },
+            {
+                "feature": "a.feature",
+                "featurePath": "specs/features/a.feature",
+                "scenario": "Two",
+                "line": 5,
+                "status": "passed",
+                "runs": [{"test": "tests/acceptance/test_a.py::test_two"}],
+            },
+        ],
+        "otherProblems": [],
+    }
+    marked = br.mark_passing_without_product(full, {("a.feature", "Two")})
+    assert marked["summary"]["otherProblems"] == 1
+    assert marked["summary"]["passesWithoutProduct"] == 1
+    assert [(o["scenario"], o["status"]) for o in marked["otherProblems"]] == [
+        ("Two", br.PASSES_WITHOUT_PRODUCT)
+    ]
+    assert full["otherProblems"] == []  # the input is left as it was
