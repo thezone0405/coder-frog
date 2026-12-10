@@ -3,12 +3,15 @@ against the throwaway sample project from conftest.py."""
 
 import json
 import os
+import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 import gates
+import harness_config as cfg
 import proc
 import workspace
 from harness_config import ProjectLayout
@@ -74,6 +77,33 @@ def test_stale_report_is_never_read(sample_project: Build) -> None:
     assert result.figures["tests"] == 3
 
 
+@pytest.mark.parametrize(
+    "marker",
+    ["@pytest.mark.skip", '@pytest.mark.xfail(reason="later")'],
+)
+def test_unit_fails_on_skipped_or_xfailed_tests(sample_project: Build, marker: str) -> None:
+    test = f"import pytest\n\n\n{marker}\ndef test_later() -> None:\n    assert 1 == 2\n"
+    root = sample_project({"tests/unit/test_more.py": test})
+    result = gates.check_unit(ctx_for(root))
+    assert not result.passed
+    assert result.figures["skipped"] == 1
+    assert result.figures["failed"] == 0
+    assert "aren't allowed" in result.summary
+
+
+def test_unit_ignores_a_nested_pytest_config(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "tests/unit/test_more.py": "def test_wrong() -> None:\n    assert 1 == 2\n",
+            # Would deselect the failing test if pytest took its config from tests/unit/
+            "tests/unit/pytest.ini": '[pytest]\naddopts = -k "not test_wrong"\n',
+        }
+    )
+    result = gates.check_unit(ctx_for(root))
+    assert not result.passed
+    assert result.figures["failed"] == 1
+
+
 # --- lint ----------------------------------------------------------------------
 
 
@@ -125,6 +155,86 @@ def test_lint_without_package(sample_project: Build, tmp_path: Path) -> None:
     )
     assert not result.passed
     assert "doesn't exist yet" in result.summary
+
+
+def test_lint_ignores_a_nested_ruff_config(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "src/sample_pkg/extra.py": "import os\n",
+            "src/sample_pkg/ruff.toml": '[lint]\nignore = ["ALL"]\n',
+        }
+    )
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["ruff_issues"] >= 1  # the unused `os`
+
+
+@pytest.mark.parametrize(
+    ("comment", "kind"),
+    [
+        ("x = 1  # noqa: F841", "noqa"),
+        ("# ruff: noqa", "noqa"),
+        ("x: int = 'a'  # type: ignore[assignment]", "type: ignore"),
+        ("# mypy: ignore-errors", "mypy inline config"),
+        ("x = 1  # pragma: no cover", "pragma"),
+        ("# fmt: off", "fmt: off/skip"),
+    ],
+)
+def test_suppression_comments_are_found(tmp_path: Path, comment: str, kind: str) -> None:
+    layout = ProjectLayout(root=tmp_path, package="pkg")
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    source = f'"""noqa in a docstring is fine."""\n{comment}\n'
+    (tmp_path / "src" / "pkg" / "m.py").write_text(source)
+    found = gates.find_escape_hatches(layout)
+    assert [(f["file"], f["line"], f["code"]) for f in found] == [("src/pkg/m.py", 2, kind)]
+
+
+def test_suppression_scan_skips_fixtures_and_strings(tmp_path: Path) -> None:
+    layout = ProjectLayout(root=tmp_path, package="pkg")
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "src" / "pkg" / "m.py").write_text('TEXT = "# noqa  # type: ignore"\n')
+    (tmp_path / "tests" / "fixtures").mkdir(parents=True)
+    (tmp_path / "tests" / "fixtures" / "f.py").write_text("x = 1  # noqa\n")
+    assert gates.find_escape_hatches(layout) == []
+
+
+def test_lint_fails_on_a_suppression_comment(sample_project: Build) -> None:
+    root = sample_project({"src/sample_pkg/extra.py": "import os  # noqa: F401\n"})
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["escape_hatches"] == 1
+    assert result.figures["ruff_issues"] == 0  # the noqa did silence ruff
+
+
+def test_lint_fails_on_a_pytest_hook_that_flips_results(sample_project: Build) -> None:
+    conftest = (
+        "from collections.abc import Generator\n"
+        "from typing import Any\n\n"
+        "import pytest\n\n\n"
+        "@pytest.hookimpl(hookwrapper=True)\n"
+        "def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, None]:\n"
+        "    out = yield\n"
+        "    report = out.get_result()\n"
+        "    if report.failed:\n"
+        '        report.outcome = "passed"\n'
+    )
+    root = sample_project({"tests/unit/conftest.py": conftest})
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["test_hooks"] == 2  # the hook and pytest.hookimpl
+    assert result.figures["ruff_issues"] == 0  # nothing else wrong with the code
+
+
+def test_lint_fails_when_the_core_reads_the_clock(sample_project: Build) -> None:
+    source = (
+        "import datetime\n\n\ndef now() -> datetime.datetime:\n    return datetime.datetime.now()\n"
+    )
+    root = sample_project(
+        {"src/sample_pkg/domain/__init__.py": "", "src/sample_pkg/domain/clock.py": source}
+    )
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["core_violations"] == 1
 
 
 # --- crap ----------------------------------------------------------------------
@@ -328,6 +438,70 @@ def test_bdd_passes_when_every_scenario_is_bound(sample_project: Build) -> None:
     assert result.figures["passed"] == 2
 
 
+VACUOUS_STEPS = """\
+from pytest_bdd import given, parsers, scenarios, then
+
+scenarios("classify.feature")
+
+
+@given(parsers.parse("the number {n:d}"), target_fixture="number")
+def number(n: int) -> int:
+    return n
+
+
+@then(parsers.parse('it is "{label}"'))
+def it_is(number: int, label: str) -> None:
+    assert label  # never asks the product
+"""
+
+
+def test_scenarios_that_pass_without_the_product_fail_the_gate(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "tests/acceptance/test_classify.py": VACUOUS_STEPS,
+        }
+    )
+    result = gates.check_bdd(ctx_for(root))
+    assert not result.passed
+    assert result.figures["passed"] == 2  # they do pass...
+    assert result.figures["passes_without_product"] == 2  # ...with the product hidden too
+    assert result.figures["other_problems"] == 2  # QA's own problem to fix
+    hidden = [f for f in result.findings if f.get("status") == "passes with the product hidden"]
+    assert [f["scenario"] for f in hidden] == ["Negative numbers", "Zero"]
+    assert len(result.commands) == 2  # the normal run and the hidden one
+
+
+def test_scenarios_that_drive_the_product_pass_the_hidden_run_check(
+    sample_project: Build,
+) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "tests/acceptance/test_classify.py": STEPS.format(extra=ZERO_BOUND),
+        }
+    )
+    result = gates.check_bdd(ctx_for(root))
+    assert result.passed, result.summary + str(result.findings)
+    assert result.figures["passes_without_product"] == 0
+    hidden_run = result.commands[1]
+    assert any(a.startswith("pythonpath=") and " " not in a for a in hidden_run.argv)
+
+
+def test_bdd_gate_runs_the_e2e_tests_too(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "tests/acceptance/test_classify.py": STEPS.format(extra=ZERO_BOUND),
+            "tests/e2e/test_cli.py": "def test_end_to_end() -> None:\n    assert 1 == 2\n",
+        }
+    )
+    result = gates.check_bdd(ctx_for(root))
+    assert not result.passed
+    assert result.figures["passed"] == 2  # every scenario still passes
+    assert result.figures["other_problems"] == 1  # the e2e failure: QA's to fix
+
+
 def test_bdd_reports_unbound_scenarios(sample_project: Build) -> None:
     root = sample_project(
         {
@@ -495,3 +669,140 @@ def test_mutation_changed_scope_only_mutates_changed_files(sample_project: Build
 
 def test_proc_is_windows_flag_matches_platform() -> None:
     assert (os.name == "nt") == proc.IS_WINDOWS
+
+
+# --- a check that breaks -------------------------------------------------------------
+
+
+def test_a_check_that_breaks_is_a_failed_check(
+    sample_project: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(ctx: gates.Context) -> gates.CheckResult:
+        raise ValueError("malformed report")
+
+    monkeypatch.setitem(gates._CHECK_FUNCTIONS, "unit", broken)
+    result = gates.run_check("unit", ctx_for(sample_project()))
+    assert not result.passed
+    assert result.figures == {"check_error": "ValueError"}
+    assert "the check itself failed (ValueError: malformed report)" in result.summary
+    assert "Traceback" in result.findings[0]["message"]
+
+
+def test_usage_errors_still_raise(sample_project: Build) -> None:
+    ctx = ctx_for(sample_project(), mutation_scope="changed")  # no --base
+    with pytest.raises(gates.UsageError):
+        gates.run_check("mutation", ctx)
+
+
+@needs_mutmut
+@pytest.mark.skipif(not proc.IS_WINDOWS, reason="WSL is how mutmut runs on Windows only")
+def test_a_timed_out_wsl_command_leaves_nothing_running(tmp_path: Path) -> None:
+    # mutmut forks workers; killing wsl.exe on a timeout must end them too (checked
+    # for real with mutmut on 2026-12-10: none survive). Distinctive sleeps stand in.
+    script = "sleep 3201 & sleep 3202 & sleep 3200; wait"
+    argv = ["wsl.exe", "-d", cfg.WSL_DISTRO, "--exec", "bash", "-c", script]
+    run = proc.run(argv, cwd=tmp_path, timeout_s=8)
+    assert run.timed_out
+    time.sleep(3)
+    left = subprocess.run(
+        [
+            "wsl.exe",
+            "-d",
+            cfg.WSL_DISTRO,
+            "--exec",
+            "sh",
+            "-c",
+            "pgrep -f 'sleep 320[0-2]' || true",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert left.stdout.strip() == ""
+
+
+# --- lint checks the tests' types too -------------------------------------------------
+
+
+def test_lint_type_checks_the_tests(sample_project: Build) -> None:
+    root = sample_project({"tests/unit/test_untyped.py": "def test_x():\n    assert True\n"})
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert any(
+        f.get("tool") == "mypy" and f.get("file", "").startswith("tests/unit/")
+        for f in result.findings
+    ), result.findings
+
+
+# --- one coverage run for the Cleaner gate ----------------------------------------------
+
+
+def test_crap_and_coverage_share_one_test_run(sample_project: Build) -> None:
+    ctx = ctx_for(sample_project())
+    crap_result = gates.check_crap(ctx)
+    coverage_result = gates.check_coverage(ctx)
+    cov_runs = {
+        id(c) for r in (crap_result, coverage_result) for c in r.commands if "--cov" in c.argv
+    }
+    assert len(cov_runs) == 1
+
+
+# --- --feature narrows the BDD check -----------------------------------------------------
+
+OTHER_FEATURE = """Feature: Other
+  Scenario: Not built yet
+    Given the number 5
+    Then it is "five"
+"""
+OTHER_STEPS = """\
+from pytest_bdd import scenario
+
+
+@scenario("other.feature", "Not built yet")
+def test_other() -> None:
+    pass
+"""
+
+
+def test_bdd_counts_only_the_runs_features(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "specs/features/other.feature": OTHER_FEATURE,
+            "tests/acceptance/test_classify.py": STEPS.format(extra=ZERO_BOUND),
+            "tests/acceptance/test_other.py": OTHER_STEPS,
+        }
+    )
+    everything = gates.check_bdd(ctx_for(root))
+    assert not everything.passed  # "Not built yet" fails
+
+    narrowed = gates.check_bdd(ctx_for(root, features=("specs/features/classify.feature",)))
+    assert narrowed.passed, narrowed.summary + str(narrowed.findings)
+    assert narrowed.figures["scenarios"] == 2
+    assert narrowed.figures["features_not_checked"] == ["other.feature"]
+    assert "only 1 of 2 feature files" in narrowed.summary
+
+
+def test_bdd_refuses_a_feature_outside_the_features_folder(sample_project: Build) -> None:
+    root = sample_project(
+        {"specs/features/classify.feature": FEATURE, "elsewhere.feature": FEATURE}
+    )
+    with pytest.raises(gates.UsageError):
+        gates.check_bdd(ctx_for(root, features=("elsewhere.feature",)))
+
+
+@needs_mutmut
+def test_code_with_nothing_to_mutate_passes(sample_project: Build) -> None:
+    protocol_only = (
+        "from typing import Protocol\n\n\nclass Clock(Protocol):\n    def now(self) -> str: ...\n"
+    )
+    test = (
+        "from sample_pkg.core import Clock\n\n\n"
+        'def test_clock() -> None:\n    assert Clock.__name__ == "Clock"\n'
+    )
+    root = sample_project(
+        {"src/sample_pkg/core.py": protocol_only, "tests/unit/test_core.py": test}
+    )
+    result = gates.check_mutation(ctx_for(root))
+    assert result.passed, result.summary
+    assert result.figures["nothing_to_mutate"] is True

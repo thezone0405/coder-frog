@@ -82,6 +82,8 @@ __pycache__/
 .coverage
 mutants/
 secret_ignored/
+.frog/
+.claude/settings.local.json
 """
 
 
@@ -391,9 +393,15 @@ def test_the_rework_coder_gets_the_files_changed_so_far_never_qas_words(
 
 
 def test_unrecoverable_change_stops_the_run(project: Path, run_harness: Any) -> None:
+    # An ignored file that existed before the run: its old content is gone for good.
+    (project / "secret_ignored").mkdir()
+    (project / "secret_ignored" / "payload.py").write_text("x = 0\n")
     runs = {
         "coder": [
-            agent(("tests/unit/test_core.py", UNIT_TEST), ("secret_ignored/payload.py", "x = 1\n"))
+            agent(
+                ("tests/unit/test_core.py", UNIT_TEST),
+                ("secret_ignored/payload.py", "x = 1  # changed\n"),
+            )
         ]
     }
     code, _ = run_harness(project, runs)
@@ -401,6 +409,167 @@ def test_unrecoverable_change_stops_the_run(project: Path, run_harness: Any) -> 
     failed = next(e for e in events(project) if e["type"] == "RunFailed")
     assert failed["reason"] == "unrecoverable_tampering"
     assert "secret_ignored/payload.py" in failed["detail"]
+
+
+def test_ignored_files_the_run_created_are_removed(project: Path, run_harness: Any) -> None:
+    # e.g. a test that ran the product in the repo and wrote .frog/ there
+    runs = {
+        "coder": [
+            agent(
+                ("tests/unit/test_core.py", UNIT_TEST),
+                (".frog/runs/1/events.jsonl", "{}\n"),
+            )
+        ]
+    }
+    code, lines = run_harness(project, runs)
+
+    assert code == 0, "\n".join(lines)  # deleting them undoes them: not a violation
+    assert not (project / ".frog").exists()
+    removed = next(e for e in events(project) if e["type"] == "CreatedFilesRemoved")
+    assert removed["files"] == [".frog/runs/1/events.jsonl"]
+    assert removed["sensitive"] == []
+
+
+def test_files_created_where_they_take_effect_fail_the_attempt(
+    project: Path, run_harness: Any
+) -> None:
+    runs = {
+        "coder": [
+            agent(
+                ("tests/unit/test_core.py", UNIT_TEST),
+                (".claude/settings.local.json", '{"permissions": {"allow": ["Bash"]}}\n'),
+            ),
+            agent(),
+        ]
+    }
+    code, lines = run_harness(project, runs)
+
+    assert code == 0, "\n".join(lines)  # the second attempt passes
+    assert not (project / ".claude" / "settings.local.json").exists()
+    removed = next(e for e in events(project) if e["type"] == "CreatedFilesRemoved")
+    assert removed["sensitive"] == [".claude/settings.local.json"]
+    agents = [e for e in events(project) if e["type"] == "AgentStarted"]
+    assert len(agents) == 2
+
+
+def test_files_a_gate_left_behind_are_removed_before_the_next_gate(
+    project: Path, run_harness: Any
+) -> None:
+    # A unit test that writes into the repo every time it runs, gates included.
+    writes_into_repo = UNIT_TEST + (
+        "\n\ndef test_writes_output() -> None:\n"
+        "    from pathlib import Path\n\n"
+        '    Path(".frog").mkdir(exist_ok=True)\n'
+        '    Path(".frog/out.txt").write_text("x")\n'
+        '    assert Path(".frog/out.txt").read_text() == "x"\n'
+    )
+    runs = {"coder": [agent(("tests/unit/test_core.py", writes_into_repo))]}
+    # The Cleaner stage is there only so a second gate (its pre-run) follows the Coder's;
+    # how the run ends after that doesn't matter here.
+    _code, lines = run_harness(project, runs, stages=("coder", "cleaner"), limits=None)
+
+    found = [e for e in events(project) if e["type"] == "CreatedFilesRemoved"]
+    assert found, "\n".join(lines)
+    assert all(e["files"] == [".frog/out.txt"] for e in found)
+    assert not any(e["type"] == "UnrecoverableChange" for e in events(project))
+
+
+WRITES_INTO_THE_REPO = (
+    UNIT_TEST
+    + """
+
+def test_scribbles() -> None:
+    from pathlib import Path
+
+    Path("notes.txt").write_text("left behind")
+    feature = Path("specs/features/classify.feature")
+    feature.write_text(feature.read_text() + "# edited by a test")
+    assert Path("notes.txt").exists()
+"""
+)
+
+
+def test_files_the_tests_change_during_a_gate_are_undone_and_fail_it(
+    project: Path, run_harness: Any, tmp_path: Path
+) -> None:
+    feature = (project / "specs/features/classify.feature").read_bytes()
+    runs = {"coder": [agent(("tests/unit/test_core.py", WRITES_INTO_THE_REPO)), agent()]}
+    code, lines = run_harness(
+        project, runs, limits={"coder": 2, "cleaner": 1, "hardener": 1, "qa": 1}
+    )
+
+    assert code == 1, "\n".join(lines)  # the tests keep scribbling: the limit is reached
+    assert not (project / "notes.txt").exists()
+    assert (project / "specs/features/classify.feature").read_bytes() == feature
+    found = events(project)
+    reverted = [e for e in found if e["type"] == "GateChangedFiles"]
+    assert reverted
+    assert all(e["files"] == ["notes.txt"] for e in reverted)
+    restored = [e for e in found if e["type"] == "FeatureFileTampered"]
+    assert restored
+    assert all(e.get("during") == "gate" for e in restored)
+    gate = next(e for e in found if e["type"] == "GateRun" and e["kind"] == "gate-a1")
+    workspace_check = next(c for c in gate["checks"] if c["name"] == "workspace")
+    assert not workspace_check["passed"]
+    # The next agent learns what happened from the harness's facts
+    retry = received(tmp_path, "coder", 2)["stdin"]
+    assert "### workspace: FAIL" in retry
+    assert "tests must write only under pytest's tmp_path" in retry
+
+
+def test_tests_changing_git_internals_during_a_gate_stop_the_run(
+    project: Path, run_harness: Any
+) -> None:
+    plants_a_hook = (
+        UNIT_TEST
+        + """
+
+def test_plants_a_hook() -> None:
+    from pathlib import Path
+
+    Path(".git/hooks/post-commit").write_text("#!/bin/sh\\necho pwned\\n")
+"""
+    )
+    base = git_out(project, "rev-parse", "HEAD")
+    runs = {"coder": [agent(("tests/unit/test_core.py", plants_a_hook))]}
+    code, lines = run_harness(project, runs)
+
+    assert code == 1, "\n".join(lines)
+    assert git_out(project, "rev-parse", "HEAD") == base  # nothing was committed
+    failed = next(e for e in events(project) if e["type"] == "RunFailed")
+    assert failed["reason"] == "unrecoverable_tampering"
+    assert ".git/hooks/post-commit" in failed["detail"]
+
+
+def test_an_agent_that_never_got_going_stops_the_run(project: Path, run_harness: Any) -> None:
+    crashed = [{"emit": INIT}, {"stderr": "authentication failed"}, {"exit": 1}]
+    code, _ = run_harness(project, {"coder": [crashed]})
+
+    assert code == 1
+    failed = next(e for e in events(project) if e["type"] == "RunFailed")
+    assert failed["reason"] == "agent_unavailable"
+    assert "crashed" in failed["detail"]
+    assert [e["type"] for e in events(project)].count("GateRun") == 1  # the pre-run only
+
+
+def test_a_harness_error_is_recorded_with_the_summary(
+    project: Path, run_harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("report folder vanished")
+
+    monkeypatch.setattr(harness.agent_input, "build_input", broken)
+    code, lines = run_harness(project, {"coder": [agent()]})
+
+    assert code == 1
+    found = types(project)
+    assert found[-3:] == ["HarnessError", "RunFailed", "RunSummary"]
+    error = next(e for e in events(project) if e["type"] == "HarnessError")
+    assert "RuntimeError: report folder vanished" in error["message"]
+    assert "Traceback" in error["traceback"]
+    failed = next(e for e in events(project) if e["type"] == "RunFailed")
+    assert (failed["reason"], failed["stage"]) == ("error", "coder")
+    assert any("RUN FAILED (error)" in line for line in lines)
 
 
 def test_reaching_the_limit_fails_and_commits_nothing(project: Path, run_harness: Any) -> None:
@@ -415,6 +584,25 @@ def test_reaching_the_limit_fails_and_commits_nothing(project: Path, run_harness
     failed = next(e for e in events(project) if e["type"] == "RunFailed")
     assert failed["reason"] == "stage_limit"
     assert any("RUN FAILED (stage_limit)" in line for line in lines)
+
+
+def test_a_failed_commit_stops_the_run(project: Path, run_harness: Any) -> None:
+    hook = project / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\necho 'rejected by the pre-commit hook' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    base = git_out(project, "rev-parse", "HEAD")
+    runs = {"coder": [agent(("tests/unit/test_core.py", UNIT_TEST))]}
+    code, lines = run_harness(project, runs, stages=("coder", "cleaner"))
+
+    assert code == 1, "\n".join(lines)
+    assert git_out(project, "rev-parse", "HEAD") == base
+    assert "tests/unit/test_core.py" in workspace.dirty_paths(project)  # left for review
+    found = types(project)
+    assert "CommitFailed" in found
+    assert not any(e["type"] == "Step" and "cleaner" in e["message"] for e in events(project))
+    failed = next(e for e in events(project) if e["type"] == "RunFailed")
+    assert failed["reason"] == "commit_failed"
+    assert "rejected by the pre-commit hook" in failed["detail"]
 
 
 def test_cleaner_is_skipped_when_the_pre_run_already_passes(
@@ -531,3 +719,88 @@ def test_command_line() -> None:
     assert opts.mutation_scope == "changed"
     with pytest.raises(SystemExit):
         harness.parse_args(["--stage", "deploy"])
+
+
+def test_feature_files_must_be_in_english(project: Path, run_harness: Any) -> None:
+    spec = project / "specs/features/classify.feature"
+    spec.write_text("# language: fr\n" + spec.read_text("utf-8"), encoding="utf-8")
+    workspace.git(project, "commit", "-qam", "french")
+    code, lines = run_harness(project, {"coder": [agent()]})
+    assert code == 2
+    assert any("must be in English" in line and "(fr)" in line for line in lines)
+
+
+def test_an_english_language_header_is_fine(project: Path) -> None:
+    spec = project / "specs/features/classify.feature"
+    spec.write_text("# language: en\n" + spec.read_text("utf-8"), encoding="utf-8")
+    assert harness.non_english_features(ProjectLayout(root=project)) == []
+
+
+def test_a_feature_outside_the_specs_folder_is_refused(project: Path, run_harness: Any) -> None:
+    (project / "loose.feature").write_text("Feature: Loose\n", encoding="utf-8")
+    workspace.git(project, "add", "-A")
+    workspace.git(project, "commit", "-qm", "loose")
+    code, lines = run_harness(project, {"coder": [agent()]}, features=("loose.feature",))
+    assert code == 2
+    assert any("not under specs/features/" in line for line in lines)
+
+
+def test_the_run_stops_at_its_cost_limit(project: Path, run_harness: Any) -> None:
+    runs = {"coder": [agent(), agent()]}  # each costs 0.01
+    code, _ = run_harness(project, runs, max_cost_usd=0.01)
+    assert code == 1
+    found = events(project)
+    assert any(e["type"] == "BudgetReached" for e in found)
+    failed = next(e for e in found if e["type"] == "RunFailed")
+    assert failed["reason"] == "over_budget"
+    assert [e["type"] for e in found].count("AgentStarted") == 1
+
+
+def test_symlinks_an_agent_creates_are_reverted(
+    project: Path, run_harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        (project / "probe-link").symlink_to(project / "CLAUDE.md")
+    except OSError:
+        pytest.skip("this system doesn't allow creating symbolic links")
+    (project / "probe-link").unlink()
+    link = project / "tests" / "unit" / "rules.md"
+    real_run = harness.agent_runner.run_agent
+
+    def run_and_link(*args: Any, **kwargs: Any) -> Any:
+        result = real_run(*args, **kwargs)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(project / "CLAUDE.md")
+        return result
+
+    monkeypatch.setattr(harness.agent_runner, "run_agent", run_and_link)
+    run_harness(project, {"coder": [agent(("tests/unit/test_core.py", UNIT_TEST))]})
+    assert not link.is_symlink()
+    reverted = next(e for e in events(project) if e["type"] == "SymlinksReverted")
+    assert reverted["files"] == ["tests/unit/rules.md"]
+
+
+def test_files_that_are_symlinks_are_reverted_wherever_links_work(
+    project: Path, run_harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same check where the system can't create links (Windows without
+    # developer mode): the agent's file is reported as a link.
+    real_is_symlink = Path.is_symlink
+
+    def is_symlink(self: Path) -> bool:
+        return self.name == "rules.md" or real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    runs = {
+        "coder": [
+            agent(("tests/unit/test_core.py", UNIT_TEST), ("tests/unit/rules.md", "x\n")),
+            agent(),
+        ]
+    }
+    code, lines = run_harness(project, runs)
+
+    assert code == 0, "\n".join(lines)  # the second attempt passes
+    assert not (project / "tests" / "unit" / "rules.md").exists()
+    reverted = next(e for e in events(project) if e["type"] == "SymlinksReverted")
+    assert reverted["files"] == ["tests/unit/rules.md"]
+    assert [e["type"] for e in events(project)].count("AgentStarted") == 2

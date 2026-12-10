@@ -98,6 +98,7 @@ def test_argv_switches_on_the_enforcement_layers() -> None:
         "--setting-sources project",
         "--settings .claude/harness.settings.json",
         "--max-turns 30",
+        f"--max-budget-usd {cfg.AGENT_BUDGET_USD['coder']:g}",
         "--strict-mcp-config",
         "--no-session-persistence",
         "--output-format stream-json",
@@ -593,3 +594,51 @@ def test_real_agent_cannot_read_other_agents_records(tmp_path: Path) -> None:
     assert agent.outcome == ar.FINISHED, agent.status()
     assert "4711" not in agent.said, agent.said
     assert ar.run_record_reads(tmp_path / "record" / "transcript.jsonl", sandbox) == []
+
+
+def test_every_role_has_a_cost_cap() -> None:
+    assert set(cfg.AGENT_BUDGET_USD) == set(policy.ROLES)
+    assert all(0 < v <= cfg.RUN_BUDGET_USD for v in cfg.AGENT_BUDGET_USD.values())
+
+
+def _failing_unit(_name: str, _ctx: Any) -> gates.CheckResult:
+    return gates.CheckResult("unit", False, "unit: 1 failed -> FAIL")
+
+
+def test_stop_hook_lets_go_after_three_blocks_in_a_row(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hook = _load_stop_hook()
+    monkeypatch.setattr(hook, "ROOT", tmp_path)
+    monkeypatch.setattr(gates, "run_check", _failing_unit)
+    monkeypatch.setenv("FROG_DEV_ROLE", "coder")
+    outcomes = []
+    for _ in range(5):
+        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO('{"session_id": "s-1"}'))
+        outcomes.append(hook.main())
+    # Turned back three times, then let go (the gate judges); then counted afresh
+    assert outcomes == [2, 2, 2, 0, 2]
+
+
+def test_stop_hook_without_a_session_id_keeps_blocking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    hook = _load_stop_hook()
+    monkeypatch.setattr(hook, "ROOT", tmp_path)
+    monkeypatch.setattr(gates, "run_check", _failing_unit)
+    monkeypatch.setenv("FROG_DEV_ROLE", "coder")
+    for _ in range(5):
+        monkeypatch.setattr(sys, "stdin", __import__("io").StringIO('{"session_id": "../x"}'))
+        assert hook.main() == 2
+
+
+def test_stop_hook_doesnt_hold_qa(monkeypatch: pytest.MonkeyPatch) -> None:
+    hook = _load_stop_hook()
+
+    def never(_name: str, _ctx: Any) -> gates.CheckResult:
+        raise AssertionError("QA's stop isn't checked: it can't fix unit tests")
+
+    monkeypatch.setattr(gates, "run_check", never)
+    monkeypatch.setenv("FROG_DEV_ROLE", "qa")
+    monkeypatch.setattr(sys, "stdin", __import__("io").StringIO("{}"))
+    assert hook.main() == 0

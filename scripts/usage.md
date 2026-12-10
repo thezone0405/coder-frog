@@ -21,9 +21,9 @@ Commands below are for Windows PowerShell. On Linux or macOS, use `.venv/bin/pyt
 
 ## 2. Before a run
 
-- **Write the spec.** Put Gherkin `.feature` files in `specs/features/`. They're the only thing that says *what* gets built. Agents can't change them.
+- **Write the spec.** Put Gherkin `.feature` files in `specs/features/`, in English (a `# language:` header other than `en` is refused). They're the only thing that says *what* gets built. Agents can't change them.
 - **Be on a working branch, not `main`.** The harness refuses to run on `main` (D1) and creates its own `frog-dev/<n>` branch from where you are.
-- **Commit or stash everything outside `specs/`.** The harness refuses to start with uncommitted changes there (D2). Uncommitted changes *inside* `specs/` are fine: the harness commits them first as `docs(spec): …`, so every run starts from a recorded spec.
+- **Commit or stash everything outside `specs/features/`.** The harness refuses to start with uncommitted changes there (D2). Uncommitted changes *inside* `specs/features/` are fine: the harness commits them first as `docs(spec): …`, so every run starts from a recorded spec.
 
 ## 3. Running it
 
@@ -35,11 +35,12 @@ That runs every stage on every feature in `specs/features/`. Options:
 
 | Option | What it does |
 |---|---|
-| `--feature specs/features/x.feature` | Only these features (repeat the option for several). Default: all of them. |
+| `--feature specs/features/x.feature` | Only these features (repeat the option for several; they must be under `specs/features/`). The agents get only these, and the QA gate counts only their scenarios: other features' tests still run, but their failures don't fail the gate. Default: all of them. |
 | `--stage coder,cleaner` | Only these stages, always in pipeline order. Default: all four. |
 | `--no-commit` | Don't commit passed stages; their changes stay in the working tree. |
 | `--mutation-scope full\|changed` | `full` (default) mutates the whole `src/coder_frog/` package; `changed` mutates only the source files changed since the run's base commit (D7). |
 | `--quiet` | Don't stream command output to the console. The logs stay complete. |
+| `--max-cost-usd 60` | Stop the run once its agents together have cost this much (`over_budget`). Default: `RUN_BUDGET_USD`. |
 
 Examples:
 
@@ -53,7 +54,7 @@ Examples:
 
 ## 4. What a run does
 
-1. **Checks it may start.** It's a git repository, not on `main`, with no uncommitted changes outside `specs/`. There's at least one feature, Claude Code is installed, and, if the Hardener runs, the WSL environment matches `poetry.lock`.
+1. **Checks it may start.** It's a git repository, not on `main`, with no uncommitted changes outside `specs/features/`. There's at least one feature, Claude Code is installed, and, if the Hardener runs, the WSL environment matches `poetry.lock`.
 2. **Creates `frog-dev/<n>`.** It commits spec changes first and records the base commit.
 3. **Runs each stage:**
    - **Pre-run:** the harness runs the stage's gate first.
@@ -67,20 +68,22 @@ Examples:
 
 | Stage | Checks | Passes when |
 |---|---|---|
-| Coder | lint, unit | ruff check, ruff format, mypy strict and import-linter are clean; all unit tests pass (at least one runs) |
+| Coder | lint, unit | ruff check, ruff format, mypy strict (on `src/` and `tests/`) and import-linter are clean, with no suppression comments, pytest hooks or core-rule breaches (`scripts/code_rules.py`); all unit tests pass (at least one runs, none skipped or xfailed) |
 | Cleaner | lint, crap, coverage, unit | as above, plus every function's CRAP ≤ 7 and 100% line and branch coverage |
-| Hardener | lint, mutation, unit | as above, plus no surviving or unresolved mutant |
-| QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing |
+| Hardener | lint, mutation, unit | as above, plus no surviving or unresolved mutant (code with nothing to mutate passes) |
+| QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing (and failing when the product is hidden: steps must drive it), and the tests in `tests/e2e/` passing |
 
 **Guards around every agent:**
 - It can only edit its own folders and run its own listed commands. Anything else is refused as it happens, through Claude Code's permission rules and the guard hook.
 - It can't read other agents' records: their prompts, transcripts and final messages (`.frog-dev/runs/*/agents/`), `events.jsonl` or `run.log`. The gate reports in `.frog-dev/runs/<n>/reports/` stay readable.
-- It can't finish while the unit tests fail (the Stop hook).
-- After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. If its transcript shows it reached another agent's records, the whole attempt is discarded and all its changes reverted (`RunRecordsRead`). Each of these fails the attempt. Changes to git-ignored files or git's own files can't be undone, so they stop the run.
+- It can't finish while the unit tests fail (the Stop hook), up to 3 turned-back stops in a row; then it may finish and the gate judges. QA isn't held: it can't change the code or the unit tests.
+- Its pytest runs only on the test folders (`tests/unit`, `contract`, `replay`, `acceptance`, `e2e`). A symbolic link it creates is reverted and fails the attempt.
+- Gates run the agents' tests, so every gate is checked the same way: files the tests changed while it ran are reverted (read-only ones restored) and the gate fails with a `workspace` check that lists them; a change that can't be undone (git internals, a git-ignored file from before the run) stops the run.
+- After it finishes, any change to a `.feature` file or `CLAUDE.md` is restored, and any edit outside its folders is reverted. If its transcript shows it reached another agent's records, the whole attempt is discarded and all its changes reverted (`RunRecordsRead`). Each of these fails the attempt. Git-ignored files created during the run (say, a test that wrote `.frog/` into the repo) are removed, here and before every gate; one created in `.venv/` or `.claude/`, where it would take effect, also fails the attempt. A change to a git-ignored file that existed before the run, or to git's own files, can't be undone, so it stops the run.
 
 **When QA fails (D8):**
-- QA retries itself when its own work is at fault: lint, an unbound scenario, or an error outside any scenario.
-- When bound scenarios or unit tests fail, that's the product's behaviour, so the run goes back to the Coder with the failing results (a *rework cycle*, at most 5), and every later stage runs again. The new Coder starts with a fresh context: the failing results and the list of files the run has changed so far (from git), never what QA said.
+- QA retries itself when its own work is at fault: lint, an unbound scenario, an error outside any scenario, or a BDD failure no scenario accounts for.
+- When bound scenarios or unit tests fail (failing unit tests always, whatever else failed), that's the product's behaviour, so the run goes back to the Coder with the failing results (a *rework cycle*, at most 5), and every later stage runs again. The new Coder starts with a fresh context: the failing results and the list of files the run has changed so far (from git), never what QA said.
 
 **Write scopes** (`scripts/policy.py`):
 
@@ -123,8 +126,13 @@ What an agent *says* is shown and recorded, but it never decides anything and ne
 | `rework_limit` | QA still failed after the last rework cycle. |
 | `rework_unavailable` | QA failed on behaviour, but the run had no Coder stage. |
 | `unrecoverable_tampering` | An agent changed a git-ignored file or git internals; nothing was restored. Check those files by hand. |
+| `commit_failed` | git refused a commit (e.g. a hook rejected it). The stage's files are left uncommitted; the event says why. |
+| `over_budget` | The run's agents together reached `--max-cost-usd`. Their last changes are left uncommitted. |
+| `agent_unavailable` | The agent never got going: it couldn't start, or it crashed or failed before its first tool call (a lost login, a rate limit, Claude Code missing). Fix that and run again. |
+| `error` | The harness itself failed. The `HarnessError` event has the traceback. |
+| `interrupted` | You pressed Ctrl+C. The agent or command that was running was stopped. |
 
-Stages that passed before the failure are already committed on the branch. The failing stage's work is left uncommitted, so you can see exactly what it tried with `git status` and `git diff`. Before the next run, commit or discard it. A new run refuses uncommitted changes outside `specs/`.
+Stages that passed before the failure are already committed on the branch. The failing stage's work is left uncommitted, so you can see exactly what it tried with `git status` and `git diff`. Before the next run, commit or discard it. A new run refuses uncommitted changes outside `specs/features/`.
 
 ## 7. Running the gates by hand
 
@@ -154,6 +162,8 @@ The harness has no config file of its own: its settings are Python constants, so
 | `AGENT_MODEL` | `"sonnet"` | The Claude model every agent uses (D3). |
 | `AGENT_TOOLS` | Read, Glob, Grep, Edit, Write, Bash | The only Claude Code tools an agent has. |
 | `MAX_TURNS` | Coder 30, Cleaner 25, Hardener 20, QA 20 | Turns per agent run (a blocked Stop counts as one). |
+| `AGENT_BUDGET_USD` | Coder 10, others 8 | Cost cap per agent run, in US dollars (Claude Code's `--max-budget-usd`). |
+| `RUN_BUDGET_USD` | `60` | Cost cap for all of a run's agents together; `--max-cost-usd` overrides it. |
 | `AGENT_TIMEOUTS` | idle 10 min for every role; one tool call 15 min (Hardener 45); overall 60 min (Hardener 120) | Stop a *stuck* agent, not a slow one (D6). The tool-call limit also covers a running hook. |
 | `BASH_TIMEOUT_MARGIN_S` | `60` | Claude Code's own Bash timeout is set this far below the tool-call limit, so a long command times out inside the agent first. |
 | `ITERATION_LIMITS` | Coder 7, Cleaner 5, Hardener 5, QA 5 | Agent runs per stage per cycle (D4). Timeouts and tamper attempts count. |
@@ -173,6 +183,7 @@ The harness has no config file of its own: its settings are Python constants, so
 
 | File | What it holds |
 |---|---|
+| `scripts/code_rules.py` | The static rules the lint check adds: no pytest hooks or plugins in agent code, and the core's import allowlist and forbidden calls (`CORE_IMPORTS_ALLOWED`, `CORE_CALLS_FORBIDDEN`). |
 | `scripts/policy.py` | Each role's write scope and allowed commands, the protected paths, the run records no agent may read (`RUN_RECORDS`), and the tool caches the post-run check tolerates. |
 | `.claude/harness.settings.json` | Settings loaded only by harness agents (`--settings`): the deny rules (`Edit(…)` for protected paths, `Read(…)` for run records; generated from `policy.py`, a test keeps them equal), the guard hook (PreToolUse), the Stop hook, `autoMemoryEnabled: false` and `claudeMdExcludes` (with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the agent's environment, Claude Code loads no CLAUDE.md itself: the root one reaches the agent only through the harness's input, and `scripts/CLAUDE.md` never does). Interactive Claude Code sessions don't load it. |
 | `.claude/hooks/guard_paths.py`, `stop_gate.py` | The two hooks. Both block when in doubt. |

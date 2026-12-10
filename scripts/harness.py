@@ -23,8 +23,10 @@ import argparse
 import dataclasses
 import datetime as dt
 import json
+import re
 import sys
-from collections.abc import Callable, Sequence
+import traceback
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,6 +59,7 @@ class RunOptions:
     limits: pipeline.Limits = field(
         default_factory=lambda: pipeline.Limits(cfg.ITERATION_LIMITS, cfg.QA_REWORK_CYCLES)
     )
+    max_cost_usd: float = cfg.RUN_BUDGET_USD  # all agents together; reaching it stops the run
 
 
 # --- Recording -------------------------------------------------------------------
@@ -190,10 +193,18 @@ def check_preconditions(opts: RunOptions) -> list[str]:
         missing = [f for f in opts.features if not opts.layout.path(f).is_file()]
         if missing:
             raise RefusedError(f"feature file(s) not found: {', '.join(missing)}")
+        outside = [f for f in opts.features if not f.startswith(specs)]
+        if outside:
+            raise RefusedError(f"feature file(s) not under {specs}: {', '.join(outside)}")
     elif not agent_input.load_features(opts.layout):
         raise RefusedError(
             f"no .feature files in {opts.layout.features_dir}: write a spec first, "
             "the agents build what the features specify"
+        )
+    if foreign := non_english_features(opts.layout):
+        raise RefusedError(
+            "feature files must be in English (no `# language:` header other than en): "
+            + ", ".join(foreign)
         )
     if opts.claude is None and agent_runner.find_claude() is None:
         raise RefusedError("Claude Code (`claude`) isn't on PATH")
@@ -202,6 +213,25 @@ def check_preconditions(opts: RunOptions) -> list[str]:
         if problem := gates.mutation_environment_problem(ctx):
             raise RefusedError(f"the Hardener stage can't run mutation tests: {problem}")
     return [p for p in dirty if p.startswith(specs)]
+
+
+_LANGUAGE = re.compile(r"^\s*#\s*language\s*:\s*(\S+)\s*$")
+
+
+def non_english_features(layout: ProjectLayout) -> list[str]:
+    """Feature files whose `# language:` header names anything but English, as
+    `path (language)`. Specs are written in English only: the harness's own scenario
+    parsing knows only the English keywords."""
+    found: list[str] = []
+    for spec in agent_input.load_features(layout):
+        for line in spec.text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                break  # the header ends at the first line that isn't a comment
+            match = _LANGUAGE.match(line)
+            if match and match.group(1) != "en":
+                found.append(f"{spec.path} ({match.group(1)})")
+    return found
 
 
 # --- The run -------------------------------------------------------------------------
@@ -220,12 +250,18 @@ class StageRecord:
 def gate_facts(result: gates.GateResult) -> pipeline.GateFacts:
     bdd = next((c for c in result.checks if c.name == "bdd"), None)
     figures = bdd.figures if bdd is not None else {}
+    workspace_check = next((c for c in result.checks if c.name == "workspace"), None)
+    unrecoverable = workspace_check is not None and bool(
+        workspace_check.figures.get("unrecoverable")
+    )
     return pipeline.GateFacts(
         passed=result.passed,
         failed_checks=tuple(c.name for c in result.checks if not c.passed),
         bdd_failing=int(figures.get("failing", 0)),
         bdd_unbound=int(figures.get("unbound", 0)),
         bdd_other=int(figures.get("other_problems", 0)),
+        unrecoverable=unrecoverable,
+        detail=workspace_check.summary if unrecoverable and workspace_check else "",
     )
 
 
@@ -249,6 +285,10 @@ class Harness:
         self.records: dict[str, StageRecord] = {}
         self.cost_usd = 0.0
         self.rec: Recorder | None = None
+        # Git-ignored files at the start of the run. A change to one of these can't be
+        # undone; any other ignored file was created during the run and is removed.
+        self.baseline_ignored: frozenset[str] = frozenset()
+        self.current_stage: str | None = None
 
     @property
     def r(self) -> Recorder:
@@ -270,8 +310,24 @@ class Harness:
         self.rec = Recorder(run_dir, self.printer)
         try:
             return self._run(spec_changes)
+        except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - recorded, never swallowed
+            return self._crashed(exc)
         finally:
             self.r.close()
+
+    def _crashed(self, exc: BaseException) -> int:
+        """The harness itself failed or was interrupted: record why, with the traceback,
+        and end the run like any other failure (RunFailed, summary, exit 1)."""
+        interrupted = isinstance(exc, KeyboardInterrupt)
+        detail = "interrupted (Ctrl+C)" if interrupted else f"{type(exc).__name__}: {exc}"
+        self.r.event(
+            "HarnessError",
+            f"harness {'interrupted' if interrupted else 'error'}: {detail}",
+            stage=self.current_stage,
+            traceback=traceback.format_exc(),
+        )
+        reason = "interrupted" if interrupted else "error"
+        return self._finish(pipeline.Fail(reason, self.current_stage, detail))
 
     def _run(self, spec_changes: list[str]) -> int:
         branch = f"{cfg.RUN_BRANCH_PREFIX}{self.run_number}"
@@ -282,6 +338,15 @@ class Harness:
         if spec_changes and self.opts.commit:
             names = ", ".join(Path(p).name for p in spec_changes)
             done = workspace.commit_paths(self.root, spec_changes, f"docs(spec): {names}")
+            if not done.committed:
+                self.r.event(
+                    "RunFailed",
+                    f"RUN FAILED (commit_failed): couldn't commit the spec changes first: "
+                    f"{done.output.strip()}",
+                    reason="commit_failed",
+                    files=spec_changes,
+                )
+                return 1
             self.r.event(
                 "SpecCommitted",
                 f"committed spec changes first: {', '.join(spec_changes)} "
@@ -292,6 +357,9 @@ class Harness:
         self.base = workspace.git(self.root, "rev-parse", "HEAD").stdout.strip()
         self.rules, self.missing_rules = agent_input.load_project_rules(self.root)
         self.features = agent_input.load_features(self.opts.layout, self.opts.features)
+        # Read-only files as the run found them (after the spec commit): every agent and
+        # every gate is checked against this, never against a later state.
+        self.read_only = ReadOnlyFiles.capture(self.root)
         self.records = {
             s: StageRecord(s) for s in pipeline.start(self.opts.stages, self.opts.limits).stages
         }
@@ -333,9 +401,13 @@ class Harness:
             features=[f.path for f in self.features],
         )
         workspace.purge_tool_caches(self.root)  # mutants/ too: a run starts clean
+        self.baseline_ignored = frozenset(
+            workspace.ignored_files(self.root, exclude=(self.run_rel,))
+        )
 
         state = pipeline.start(self.opts.stages, self.opts.limits)
         while not isinstance(state.step, pipeline.Done | pipeline.Fail):
+            self.current_stage = state.stage
             self.r.event("Step", f"-- {self._describe(state.step)}", step=step_record(state.step))
             result = self._execute(state.step)
             self.r.event(
@@ -375,19 +447,46 @@ class Harness:
         raise ValueError(f"no executor for {step}")
 
     def _purge(self) -> None:
+        """Before every gate: tool caches (mutants/ kept) and the git-ignored files the
+        run created (e.g. a test that wrote `.frog/` into the repo), so each gate starts
+        from the same state."""
         workspace.purge_tool_caches(self.root, keep=("mutants",))
+        created = self._created_ignored(workspace.ignored_files(self.root, exclude=(self.run_rel,)))
+        if created:
+            workspace.remove_files(self.root, created)
+            self.r.event(
+                "CreatedFilesRemoved",
+                f"removed {len(created)} git-ignored file(s) created during the run, so the "
+                f"gate starts clean: {', '.join(created)}",
+                stage=self.current_stage,
+                files=created,
+                sensitive=[],
+            )
+
+    def _created_ignored(self, paths: Iterable[str]) -> list[str]:
+        """The git-ignored `paths` that didn't exist when the run started."""
+        return sorted(p for p in paths if p not in self.baseline_ignored)
 
     def _run_gate(self, stage: str, kind: str) -> gates.GateResult:
         self._purge()
+        before = workspace.snapshot(self.root, exclude=(self.run_rel,))
         report_dir = self.root / self.run_rel / "reports" / f"{self.r.seq + 1:04d}-{stage}-{kind}"
         ctx = gates.Context(
             layout=self.opts.layout,
             report_dir=report_dir,
-            options=gates.Options(mutation_scope=self.opts.mutation_scope, base=self.base),
+            options=gates.Options(
+                mutation_scope=self.opts.mutation_scope,
+                base=self.base,
+                features=self.opts.features,
+            ),
             on_line=None if self.opts.quiet else (lambda line: self.printer(f"      {line}")),
             on_event=lambda line: self.r.show(f"    {line}"),
         )
         result = gates.run_stage(stage, ctx)
+        # A gate runs the agents' tests: whatever they changed is checked like an agent's work.
+        after = self._check_after_gate(stage, before)
+        if after is not None:
+            result = gates.GateResult(result.stage, [*result.checks, after])
         report_dir.mkdir(parents=True, exist_ok=True)
         (report_dir / "gate.json").write_text(
             json.dumps(result.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
@@ -408,7 +507,107 @@ class Harness:
             self.r.show(f"    {check.summary}")
         return result
 
+    def _check_after_gate(self, stage: str, before: workspace.Snapshot) -> gates.CheckResult | None:
+        """What the tests changed while a gate ran, undone where it can be.
+
+        Returns a failing `workspace` check (added to the gate's result, so the gate
+        fails and the next agent sees what was undone), or None if nothing changed.
+        Git-ignored files the run created are removed without failing anything, as
+        after an agent (M2).
+        """
+        assert self.read_only is not None
+        changes = workspace.changed_since(self.root, before, exclude=(self.run_rel,))
+        created = self._created_ignored(changes.ignored)
+        existing = [p for p in changes.ignored if p not in created]
+        if existing or changes.git_internals:
+            files = existing + changes.git_internals
+            detail = (
+                f"{stage}: the tests changed file(s) that can't be restored while the gate ran: "
+                + ", ".join(files)
+            )
+            self.r.event(
+                "UnrecoverableChange",
+                detail,
+                stage=stage,
+                ignored=existing,
+                git_internals=changes.git_internals,
+                during="gate",
+            )
+            return gates.CheckResult(
+                "workspace",
+                False,
+                f"workspace: {detail} -> FAIL",
+                {"unrecoverable": True, "files": files},
+                [
+                    {"file": f, "message": "changed while the gate ran; can't be restored"}
+                    for f in files
+                ],
+            )
+        if created:
+            workspace.remove_files(self.root, [p for p in created if (self.root / p).exists()])
+            self.r.event(
+                "CreatedFilesRemoved",
+                f"{stage}: removed git-ignored file(s) the tests created while the gate ran: "
+                + ", ".join(created),
+                stage=stage,
+                files=created,
+                sensitive=[],
+                during="gate",
+            )
+        read_only = self.read_only.changed(self.root)
+        if read_only:
+            self.read_only.restore(self.root, read_only)
+            self.r.event(
+                "FeatureFileTampered",
+                f"{stage}: the tests changed read-only file(s) while the gate ran, restored: "
+                + ", ".join(read_only),
+                stage=stage,
+                files=read_only,
+                during="gate",
+            )
+        reverted = [p for p in changes.files if p not in read_only]
+        if reverted:
+            workspace.restore(self.root, reverted, before)
+            self.r.event(
+                "GateChangedFiles",
+                f"{stage}: the tests changed file(s) while the gate ran, reverted: "
+                + ", ".join(reverted),
+                stage=stage,
+                files=reverted,
+            )
+        if not (read_only or reverted):
+            return None
+        findings = [
+            {"file": p, "message": "read-only; the tests changed it while the gate ran (restored)"}
+            for p in read_only
+        ] + [
+            {
+                "file": p,
+                "message": "the tests changed it while the gate ran (reverted); tests must "
+                "write only under pytest's tmp_path",
+            }
+            for p in reverted
+        ]
+        return gates.CheckResult(
+            "workspace",
+            False,
+            f"workspace: the tests changed {len(read_only) + len(reverted)} file(s) while the "
+            "gate ran, now undone -> FAIL",
+            {"reverted": reverted, "read_only_restored": read_only},
+            findings,
+        )
+
     def _pre_run(self, stage: str) -> pipeline.Result:
+        if stage == "hardener":
+            # mutmut reuses the results it stored in mutants/. They're kept between
+            # this stage's attempts only: tests and code may have changed since an
+            # earlier Hardener stage (Cleaner, rework), so a stored "killed" could be stale.
+            workspace.purge_tool_caches(self.root)
+            self.r.event(
+                "MutantsCleared",
+                "hardener: cleared mutants/ so the pre-run starts from fresh mutation results",
+                stage=stage,
+            )
         self.stage_snapshot = workspace.snapshot(self.root, exclude=(self.run_rel,))
         result = self._run_gate(stage, "pre-run")
         self.last_results = list(result.checks)
@@ -458,7 +657,6 @@ class Harness:
             input_sha256=built.sha256(),
             input_file=(agent_dir / "input.json").relative_to(self.root).as_posix(),
         )
-        self.read_only = ReadOnlyFiles.capture(self.root)
         self.attempt_snapshot = workspace.snapshot(self.root, exclude=(self.run_rel,))
         run = agent_runner.run_agent(
             policy.ROLES[stage],
@@ -469,6 +667,8 @@ class Harness:
             on_event=lambda line: self.r.show(f"  | {line}"),
         )
         self.cost_usd += run.cost_usd or 0.0
+        tool_calls = sum(run.tool_calls.values())
+        over_budget = self.cost_usd >= self.opts.max_cost_usd
         self.r.event(
             "AgentFinished",
             f"{stage}: agent {run.status()}"
@@ -480,8 +680,19 @@ class Harness:
             cost_usd=run.cost_usd,
             said=run.said,  # recorded and shown; never decides anything, never passed on
             claimed_edits=run.claimed_edits,
+            tool_calls=tool_calls,
         )
-        return pipeline.AgentDone(run.outcome)
+        if over_budget:
+            self.r.event(
+                "BudgetReached",
+                f"agent cost ${self.cost_usd:.2f} has reached the run's limit "
+                f"(${self.opts.max_cost_usd:.2f}, --max-cost-usd)",
+                cost_usd=round(self.cost_usd, 4),
+                max_cost_usd=self.opts.max_cost_usd,
+            )
+        return pipeline.AgentDone(
+            run.outcome, tool_calls=tool_calls, detail=run.status(), over_budget=over_budget
+        )
 
     def _check_workspace(self, stage: str) -> pipeline.Result:
         assert self.read_only is not None
@@ -489,18 +700,32 @@ class Harness:
         role = policy.ROLES[stage]
         changes = workspace.changed_since(self.root, self.attempt_snapshot, exclude=(self.run_rel,))
         problems: list[str] = []
-        if changes.tampered_unrecoverably:
-            detail = "changed and can't be restored: " + ", ".join(
-                changes.ignored + changes.git_internals
-            )
+        created = self._created_ignored(changes.ignored)
+        existing = [p for p in changes.ignored if p not in created]
+        if existing or changes.git_internals:
+            detail = "changed and can't be restored: " + ", ".join(existing + changes.git_internals)
             self.r.event(
                 "UnrecoverableChange",
                 f"{stage}: {detail}",
                 stage=stage,
-                ignored=changes.ignored,
+                ignored=existing,
                 git_internals=changes.git_internals,
             )
             return pipeline.WorkspaceChecked(clean=False, unrecoverable=True, detail=detail)
+        if created:
+            # Created during the run, so deleting them restores the run's starting state.
+            workspace.remove_files(self.root, [p for p in created if (self.root / p).exists()])
+            sensitive = [p for p in created if policy.matches_any(p, policy.SENSITIVE_IGNORED)]
+            self.r.event(
+                "CreatedFilesRemoved",
+                f"{stage}: removed git-ignored file(s) created during the run: {', '.join(created)}"
+                + (f" (where they take effect: {', '.join(sensitive)})" if sensitive else ""),
+                stage=stage,
+                files=created,
+                sensitive=sensitive,
+            )
+            if sensitive:
+                problems.append("created files in the virtualenv or Claude Code's settings")
 
         tampered = self.read_only.changed(self.root)
         if tampered:
@@ -525,6 +750,18 @@ class Harness:
             )
             problems.append("out-of-scope changes")
         kept = [p for p in changes.files if p not in out_of_scope and p not in tampered]
+        # A symlink can point anywhere, including at protected files: never kept.
+        links = [p for p in kept if (self.root / p).is_symlink()]
+        if links:
+            workspace.restore(self.root, links, self.attempt_snapshot)
+            self.r.event(
+                "SymlinksReverted",
+                f"{stage}: created symbolic link(s), reverted: {', '.join(links)}",
+                stage=stage,
+                files=links,
+            )
+            problems.append("symbolic links")
+            kept = [p for p in kept if p not in links]
         transcript = self.agent_dir / "transcript.jsonl" if self.agent_dir else None
         reads = (
             agent_runner.run_record_reads(transcript, self.root)
@@ -601,14 +838,10 @@ class Harness:
                 sha=done.sha,
                 files=files,
             )
-        else:
-            self.r.event(
-                "CommitFailed",
-                f"{stage}: commit failed, files left uncommitted: {done.output.strip()}",
-                stage=stage,
-                files=files,
-            )
-        return pipeline.CommitDone()
+            return pipeline.CommitDone()
+        detail = f"commit failed, files left uncommitted: {done.output.strip()}"
+        self.r.event("CommitFailed", f"{stage}: {detail}", stage=stage, files=files)
+        return pipeline.CommitDone(ok=False, detail=f"{stage}: {detail}")
 
     def _commit_message(self, stage: str, cycle: int) -> str:
         names = ", ".join(Path(f.path).name for f in self.features) or "harness run"
@@ -687,6 +920,8 @@ class Harness:
                 return "passed" if g.passed else f"failed: {', '.join(g.failed_checks)}"
             case pipeline.AgentDone(outcome=outcome):
                 return f"agent {outcome}"
+            case pipeline.CommitDone(ok=False, detail=detail):
+                return detail
             case pipeline.WorkspaceChecked(clean=clean, detail=detail):
                 return "workspace clean" if clean else f"workspace: {detail}"
         return "done"
@@ -711,6 +946,12 @@ def parse_args(argv: Sequence[str] | None = None) -> RunOptions:
     parser.add_argument(
         "--quiet", action="store_true", help="don't stream command output (logs stay complete)"
     )
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=cfg.RUN_BUDGET_USD,
+        help=f"stop the run once its agents have cost this much (default {cfg.RUN_BUDGET_USD:g})",
+    )
     args = parser.parse_args(argv)
     stages = tuple(s.strip() for s in args.stage.split(",")) if args.stage else pipeline.STAGES
     unknown = [s for s in stages if s not in pipeline.STAGES]
@@ -723,6 +964,7 @@ def parse_args(argv: Sequence[str] | None = None) -> RunOptions:
         commit=not args.no_commit,
         mutation_scope=args.mutation_scope,
         quiet=args.quiet,
+        max_cost_usd=args.max_cost_usd,
     )
 
 

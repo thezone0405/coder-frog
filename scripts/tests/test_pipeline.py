@@ -105,6 +105,30 @@ def test_the_agents_outcome_doesnt_change_the_decision() -> None:
         assert steps[-1] == p.CheckWorkspace("coder", 1)  # the gate decides, always
 
 
+@pytest.mark.parametrize(
+    "done",
+    [
+        p.AgentDone("could_not_start", detail="could not start: claude not found"),
+        p.AgentDone("crashed", tool_calls=0, detail="crashed in 2s"),
+        p.AgentDone("failed", tool_calls=0, detail="failed, 0 turns in 1s"),
+    ],
+)
+def test_an_agent_that_never_got_going_stops_the_run(done: p.AgentDone) -> None:
+    steps = play([p.PreRunDone(fail("unit")), done], stages=("coder",))
+    assert steps[-1] == p.Fail(
+        "agent_unavailable", "coder", f"coder: the agent never got going ({done.detail})"
+    )
+
+
+@pytest.mark.parametrize(
+    "done",
+    [p.AgentDone("crashed", tool_calls=3), p.AgentDone("timed_out", tool_calls=0)],
+)
+def test_an_agent_that_did_work_is_an_attempt_however_it_ended(done: p.AgentDone) -> None:
+    steps = play([p.PreRunDone(fail("unit")), done], stages=("coder",))
+    assert steps[-1] == p.CheckWorkspace("coder", 1)
+
+
 def test_violation_fails_the_attempt_even_if_the_gate_passes() -> None:
     violation = p.WorkspaceChecked(clean=False, detail="README.md restored")
     steps = play([p.PreRunDone(fail("unit")), *attempt(PASS, violation)], stages=("coder",))
@@ -118,6 +142,36 @@ def test_unrecoverable_tampering_stops_the_run() -> None:
     )
     steps = play([p.PreRunDone(fail("unit")), AGENT, bad], stages=("coder",))
     assert steps[-1] == p.Fail("unrecoverable_tampering", "coder", ".git/hooks/pre-commit changed")
+
+
+@pytest.mark.parametrize("where", ["pre-run", "gate"])
+def test_tests_changing_what_cant_be_restored_stop_the_run(where: str) -> None:
+    bad = p.GateFacts(
+        passed=False,
+        failed_checks=("workspace",),
+        unrecoverable=True,
+        detail="workspace: .git/hooks/post-commit changed",
+    )
+    results: list[p.Result] = (
+        [p.PreRunDone(bad)] if where == "pre-run" else [p.PreRunDone(fail("unit")), AGENT, CLEAN]
+    )
+    if where == "gate":
+        results.append(p.GateDone(bad))
+    steps = play(results, stages=("coder",))
+    assert steps[-1] == p.Fail(
+        "unrecoverable_tampering", "coder", "workspace: .git/hooks/post-commit changed"
+    )
+
+
+def test_tests_writing_into_the_repo_during_the_qa_gate_are_qas_to_fix() -> None:
+    assert p.qa_owns(fail("workspace"))
+    assert not p.qa_owns(fail("bdd", bdd_failing=1))
+
+
+def test_a_failed_commit_stops_the_run() -> None:
+    failed = p.CommitDone(ok=False, detail="coder: commit failed: hook rejected it")
+    steps = play([p.PreRunDone(fail("unit")), *attempt(PASS), failed])
+    assert steps[-1] == p.Fail("commit_failed", "coder", "coder: commit failed: hook rejected it")
 
 
 def test_qa_fixes_its_own_problems() -> None:
@@ -198,3 +252,22 @@ def test_out_of_order_results_are_rejected() -> None:
     state = p.start(("coder",), LIMITS)
     with pytest.raises(ValueError, match="doesn't follow"):
         p.next_step(state, p.CommitDone())
+
+
+def test_failing_unit_tests_in_the_qa_gate_are_always_rework() -> None:
+    # QA can't change the code or the unit tests, whatever else failed
+    assert not p.qa_owns(fail("unit", "bdd", bdd_unbound=1))
+    assert not p.qa_owns(fail("unit", "lint"))
+
+
+def test_a_bdd_failure_no_scenario_accounts_for_is_qas() -> None:
+    assert p.qa_owns(fail("bdd"))  # e.g. pytest's exit code only
+    assert not p.qa_owns(fail("bdd", bdd_failing=2))
+
+
+def test_reaching_the_runs_cost_limit_stops_it() -> None:
+    done = p.AgentDone("finished", tool_calls=4, over_budget=True)
+    steps = play([p.PreRunDone(fail("unit")), done], stages=("coder",))
+    assert steps[-1] == p.Fail(
+        "over_budget", "coder", "coder: the run's agent cost limit is reached"
+    )

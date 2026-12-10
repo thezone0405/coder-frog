@@ -35,20 +35,25 @@ PROTECTED: tuple[str, ...] = (
     "**/CLAUDE.md",
     "README.md",
     "LICENSE",
-    # Packaging and tool configuration: what defines the gates
-    "pyproject.toml",
+    # Packaging and tool configuration: what defines the gates. At any depth: pytest
+    # takes its config from the folder it's given and upwards, and ruff uses the
+    # closest config to each file, so a nested one would override the root's.
+    "**/pyproject.toml",
     "poetry.lock",
-    ".importlinter",
-    "setup.cfg",
-    "tox.ini",
-    "pytest.ini",
-    "mypy.ini",
-    ".mypy.ini",
-    "ruff.toml",
-    ".ruff.toml",
-    ".coveragerc",
-    ".gitignore",
-    ".gitattributes",
+    "**/.importlinter",
+    "**/setup.cfg",
+    "**/tox.ini",
+    "**/pytest.ini",
+    "**/.pytest.ini",
+    "**/pytest.toml",
+    "**/.pytest.toml",
+    "**/mypy.ini",
+    "**/.mypy.ini",
+    "**/ruff.toml",
+    "**/.ruff.toml",
+    "**/.coveragerc",
+    "**/.gitignore",
+    "**/.gitattributes",
     # The harness itself and its settings
     "scripts/**",
     ".claude/**",
@@ -77,6 +82,12 @@ RUN_RECORDS: tuple[str, ...] = (
 # Folders that hold run records: a Glob or Grep rooted at one would reach them.
 _RUN_RECORD_PARENTS: tuple[str, ...] = (".frog-dev", ".frog-dev/runs", ".frog-dev/runs/*")
 
+# Git-ignored places where a new file takes effect by being there: the virtualenv
+# (`.pth` files, packages) and Claude Code's settings. A file created there during a
+# run is removed like any other the run created (workspace.py), but it also fails
+# the agent's attempt.
+SENSITIVE_IGNORED: tuple[str, ...] = (".venv/**", ".claude/**")
+
 # Files tools create while agents run tests. Tolerated by the post-run diff;
 # the harness deletes them before every gate.
 TOOL_CACHES: tuple[str, ...] = (
@@ -104,6 +115,19 @@ class Command:
     # True: extra arguments may follow (checked by `_safe_extra_args`).
     takes_args: bool = False
     purpose: str = ""
+    # True: at least one argument must follow (e.g. mutant names, so an agent
+    # can't start a full mutation run, which only the harness runs).
+    requires_args: bool = False
+    # Non-empty: every extra argument that isn't a flag is a path or node id under one
+    # of these folders (so pytest can't be pointed at scripts/tests or the fixtures).
+    path_prefixes: tuple[str, ...] = ()
+
+    @property
+    def usage(self) -> str:
+        """The command as shown to agents: `<args>` required, `[args]` optional."""
+        if self.requires_args:
+            return f"{self.text} <args>"
+        return self.text + (" [args]" if self.takes_args else "")
 
     @property
     def tokens(self) -> tuple[str, ...]:
@@ -117,14 +141,22 @@ class Role:
     commands: tuple[Command, ...]
 
 
-def _gate(stage: str, purpose: str, takes_args: bool = False) -> Command:
-    return Command(f"{VENV_PYTHON} scripts/gates.py {stage}", takes_args, purpose)
+def _gate(
+    stage: str, purpose: str, takes_args: bool = False, requires_args: bool = False
+) -> Command:
+    text = f"{VENV_PYTHON} scripts/gates.py {stage}"
+    return Command(text, takes_args or requires_args, purpose, requires_args)
 
 
+# Test folders an agent's pytest may be pointed at (any role may run any of them).
+TEST_RUN_DIRS = ("tests/unit", "tests/contract", "tests/replay", "tests/acceptance", "tests/e2e")
 _PYTEST = Command(
     f"{VENV_PYTHON} -m pytest",
     takes_args=True,
-    purpose="run pytest (all tests, or the given test files / node ids)",
+    purpose="run pytest (all tests, or test files / node ids under "
+    + ", ".join(TEST_RUN_DIRS)
+    + ")",
+    path_prefixes=TEST_RUN_DIRS,
 )
 _UNIT = _gate("unit", "the unit-test check every gate includes")
 
@@ -172,8 +204,14 @@ ROLES: dict[str, Role] = {
             _UNIT,
             _ruff_format(*(t.removesuffix("/**") for t in _TESTS)),
             _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
-            _gate("mutation", "mutmut in WSL (all, or the given mutant names)", True),
-            _gate("hardener", "the exact gate for your stage"),
+            # Targeted runs only: full mutation runs (the Hardener's pre-run and gate)
+            # belong to the harness, never to an agent (scripts/CLAUDE.md §8.6).
+            _gate(
+                "mutation",
+                "mutmut on the given mutant names only "
+                "(e.g. coder_frog.domain.config.x_load__mutmut_3)",
+                requires_args=True,
+            ),
         ),
     ),
     "qa": Role(
@@ -333,12 +371,16 @@ _SAFE_ARG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./:\[\]=,ǁ-]*$")
 _SAFE_FLAGS = frozenset({"-q", "-qq", "-v", "-vv", "-x", "-ra", "--lf", "--ff", "--no-header"})
 
 
-def _safe_extra_args(args: tuple[str, ...]) -> bool:
+def _safe_extra_args(args: tuple[str, ...], path_prefixes: tuple[str, ...] = ()) -> bool:
     for arg in args:
         if arg in _SAFE_FLAGS:
             continue
         if not _SAFE_ARG.match(arg) or ".." in arg or ".frog-dev" in arg.lower():
             return False
+        if path_prefixes:
+            path = arg.split("::", 1)[0].removeprefix("./")
+            if not any(path == p or path.startswith(p + "/") for p in path_prefixes):
+                return False
     return True
 
 
@@ -353,11 +395,11 @@ def allowed_command(role: Role, command: str) -> Command | None:
     for cmd in role.commands:
         prefix = cmd.tokens
         if tokens == prefix:
-            return cmd
+            return None if cmd.requires_args else cmd
         if (
             cmd.takes_args
             and tokens[: len(prefix)] == prefix
-            and _safe_extra_args(tokens[len(prefix) :])
+            and _safe_extra_args(tokens[len(prefix) :], cmd.path_prefixes)
         ):
             return cmd
     return None
@@ -374,7 +416,8 @@ def allowed_tool_rules(role: Role) -> list[str]:
     rules = ["Read", "Glob", "Grep"]
     rules += [f"Edit({glob})" for glob in role.write_scope]
     for cmd in role.commands:
-        rules.append(f"Bash({cmd.text})")
+        if not cmd.requires_args:
+            rules.append(f"Bash({cmd.text})")
         if cmd.takes_args:
             rules.append(f"Bash({cmd.text} *)")
     return rules

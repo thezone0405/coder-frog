@@ -78,7 +78,12 @@ def venv_python() -> str:
 
 
 def build_argv(
-    claude: Sequence[str], role: policy.Role, *, model: str, max_turns: int
+    claude: Sequence[str],
+    role: policy.Role,
+    *,
+    model: str,
+    max_turns: int,
+    max_budget_usd: float | None = None,
 ) -> list[str]:
     return [
         *claude,
@@ -97,6 +102,8 @@ def build_argv(
         *policy.allowed_tool_rules(role),
         "--max-turns",
         str(max_turns),
+        "--max-budget-usd",
+        f"{max_budget_usd if max_budget_usd is not None else cfg.AGENT_BUDGET_USD[role.name]:g}",
         "--strict-mcp-config",
         "--no-session-persistence",
         "--output-format",
@@ -403,37 +410,41 @@ def run_agent(
 
     state = StreamState(started=started, last_activity=started)
     timeout_kind: str | None = None
-    with (record_dir / "transcript.jsonl").open("w", encoding="utf-8") as transcript:
-        while True:
-            deadline, kind = _deadline(state, timeouts)
-            try:
-                item = lines.get(timeout=max(deadline - time.monotonic(), 0.0))
-            except queue.Empty:
-                if time.monotonic() >= deadline:
-                    timeout_kind = kind
-                    show(f"agent {role.name}: TIMED OUT ({kind} limit), stopping it")
-                    proc.kill_tree(child)
-                    break
-                continue
-            if item is _EOF:
-                break
-            transcript.write(item if item.endswith("\n") else item + "\n")
-            transcript.flush()
-            try:
-                event = json.loads(item)
-            except json.JSONDecodeError:
-                state.last_activity = time.monotonic()
-                show(f"(non-JSON output) {_one_line(item)}")
-                continue
-            if isinstance(event, dict):
-                for line in state.handle(event, time.monotonic()):
-                    show(line)
-
     try:
-        child.wait(timeout=30)
-    except subprocess.TimeoutExpired:
-        proc.kill_tree(child)
-        child.wait()
+        with (record_dir / "transcript.jsonl").open("w", encoding="utf-8") as transcript:
+            while True:
+                deadline, kind = _deadline(state, timeouts)
+                try:
+                    item = lines.get(timeout=max(deadline - time.monotonic(), 0.0))
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        timeout_kind = kind
+                        show(f"agent {role.name}: TIMED OUT ({kind} limit), stopping it")
+                        proc.kill_tree(child)
+                        break
+                    continue
+                if item is _EOF:
+                    break
+                transcript.write(item if item.endswith("\n") else item + "\n")
+                transcript.flush()
+                try:
+                    event = json.loads(item)
+                except json.JSONDecodeError:
+                    state.last_activity = time.monotonic()
+                    show(f"(non-JSON output) {_one_line(item)}")
+                    continue
+                if isinstance(event, dict):
+                    for line in state.handle(event, time.monotonic()):
+                        show(line)
+
+        try:
+            child.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill_tree(child)
+            child.wait()
+    except BaseException:
+        proc.kill_tree(child)  # interrupted (Ctrl+C): never leave the agent running
+        raise
     for reader in readers:
         reader.join(timeout=10)
     stderr = "".join(stderr_lines)

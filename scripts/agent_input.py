@@ -41,7 +41,10 @@ FEATURE_ROLES = frozenset({"coder", "qa"})
 
 CHECK_MEANING = {
     "unit": "all unit tests pass (at least one test runs)",
-    "lint": "ruff check, ruff format --check, mypy --strict and import-linter report nothing",
+    "lint": (
+        "ruff check, ruff format --check, mypy --strict and import-linter report nothing, "
+        "and the code has no suppression comments, no pytest hooks and no core-rule breaches"
+    ),
     "crap": f"every function's CRAP score is at most {cfg.CRAP_MAX:g}",
     "coverage": f"{cfg.COVERAGE_MIN_PERCENT:g}% line and branch coverage of the package",
     "mutation": f"at most {cfg.MUTATION_SURVIVORS_MAX} surviving mutants, none unresolved",
@@ -178,7 +181,7 @@ def check_dict(result: gates.CheckResult) -> dict[str, Any]:
         "summary": result.summary,
         "figures": result.figures,
         "findings": result.findings,
-        "commands": [f"$ {c.display} -> {c.status()}" for c in result.commands],
+        "commands": [f"$ {c.display} -> {c.outcome()}" for c in result.commands],
     }
 
 
@@ -369,8 +372,6 @@ def build_input(
         rework_results=tuple(check_dict(r) for r in rework_results if not r.passed),
         budget_chars=budget_chars or cfg.AGENT_INPUT_BUDGET_CHARS[role],
         write_scope=policy_role.write_scope,
-        commands=tuple(
-            (c.text + (" [args]" if c.takes_args else ""), c.purpose) for c in policy_role.commands
-        ),
+        commands=tuple((c.usage, c.purpose) for c in policy_role.commands),
         changed_files=tuple(sorted(changed_files)),
     )

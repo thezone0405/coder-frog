@@ -24,6 +24,7 @@ from typing import Any
 
 UNBOUND = "not bound to a test"
 NOT_IN_FEATURES = "not in the feature files"
+PASSES_WITHOUT_PRODUCT = "passes with the product hidden"
 TRACEBACK_MAX = 4000
 
 _SCENARIO = re.compile(r"^\s*(?:Scenario Outline|Scenario Template|Scenario|Example):\s*(.*?)\s*$")
@@ -273,8 +274,30 @@ def report(
     features_dir: str,
     paths: Paths,
     exit_code: int | None,
+    ignored_features: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """The full BDD report: every expected scenario with its runs. No timestamps; sorted."""
+    """The full BDD report: every expected scenario with its runs. No timestamps; sorted.
+
+    Scenarios of `ignored_features` (feature files the run isn't about) are left out
+    altogether: neither reported nor counted, and their tests' failures aren't
+    problems of this run.
+    """
+    ignored_cases = {
+        case.test_id
+        for (f, _), rs in runs.items()
+        if f in ignored_features
+        for r in rs
+        if (case := _case_for(r, cases)) is not None
+    }
+    # A test that failed before its scenario started (a step with no definition) has
+    # no cucumber entry; pytest-bdd's error names the feature file instead.
+    ignored_cases |= {
+        c.test_id
+        for c in cases
+        if _names_feature(f"{c.message}\n{c.text}", ignored_features, features_dir)
+    }
+    runs = {k: rs for k, rs in runs.items() if k[0] not in ignored_features}
+    cases = [c for c in cases if c.test_id not in ignored_cases]
     scenarios = []
     for feature, name, line in sorted(expected):
         scenario_runs = runs.get((feature, name), [])
@@ -322,6 +345,7 @@ def report(
     return {
         "tool": "pytest-bdd (cucumber JSON + JUnit XML)",
         "featuresDir": features_dir,
+        "ignoredFeatures": sorted(ignored_features),
         "summary": {
             "scenarios": len(scenarios),
             "passed": counts["passed"],
@@ -335,6 +359,49 @@ def report(
         "scenarios": scenarios,
         "otherProblems": other,
     }
+
+
+def _names_feature(text: str, features: frozenset[str], features_dir: str) -> bool:
+    """Whether pytest-bdd's error text says it's about one of `features`."""
+    if not features:
+        return False
+    text = text.replace("\\", "/")
+    base = features_dir.rstrip("/")
+    return any(f'{base}/{f}"' in text for f in features)  # absolute or relative path
+
+
+def passed_scenarios(runs: dict[tuple[str, str], list[Run]]) -> set[tuple[str, str]]:
+    """(feature, scenario) whose every run passed."""
+    return {key for key, rs in runs.items() if rs and all(r.status == "passed" for r in rs)}
+
+
+def mark_passing_without_product(
+    full: dict[str, Any], hidden_passed: set[tuple[str, str]]
+) -> dict[str, Any]:
+    """The report with every scenario that passed in the normal run *and* with the
+    product hidden added to `otherProblems`: its steps never reach the product, so its
+    passing proves nothing. Returns a new report; the input is left as it is."""
+    vacuous = [
+        s
+        for s in full["scenarios"]
+        if s["status"] == "passed" and (s["feature"], s["scenario"]) in hidden_passed
+    ]
+    other = list(full["otherProblems"]) + [
+        {
+            "feature": s["featurePath"],
+            "scenario": s["scenario"],
+            "line": s["line"],
+            "status": PASSES_WITHOUT_PRODUCT,
+            "error": (
+                "this scenario also passed with the product hidden (importing it fails), so "
+                "its steps never exercise it; make them drive the real product"
+            ),
+            "tests": [r["test"] for r in s["runs"]],
+        }
+        for s in vacuous
+    ]
+    summary = {**full["summary"], "otherProblems": len(other), "passesWithoutProduct": len(vacuous)}
+    return {**full, "summary": summary, "otherProblems": other}
 
 
 def findings(full: dict[str, Any]) -> list[dict[str, Any]]:

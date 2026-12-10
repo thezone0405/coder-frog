@@ -36,6 +36,10 @@ AGENT_MODEL = "sonnet"
 # Built-in tools an agent has at all; what it may do with them is set per role in policy.py.
 AGENT_TOOLS = ("Read", "Glob", "Grep", "Edit", "Write", "Bash")
 MAX_TURNS: dict[str, int] = {"coder": 30, "cleaner": 25, "hardener": 20, "qa": 20}
+# Cost caps in US dollars: per agent run (Claude Code's --max-budget-usd), and for all of
+# a run's agents together (the harness stops the run once it's reached; --max-cost-usd).
+AGENT_BUDGET_USD: dict[str, float] = {"coder": 10.0, "cleaner": 8.0, "hardener": 8.0, "qa": 8.0}
+RUN_BUDGET_USD = 60.0
 
 
 @dataclass(frozen=True)
@@ -111,7 +115,12 @@ class ProjectLayout:
     tests_dir: str = "tests"
     unit_test_dirs: tuple[str, ...] = ("tests/unit", "tests/contract", "tests/replay")
     acceptance_dir: str = "tests/acceptance"
+    e2e_dir: str = "tests/e2e"  # run by the QA gate with the acceptance tests
     features_dir: str = "specs/features"
+    config_file: str = "pyproject.toml"  # passed explicitly to pytest and ruff
+    lint_exclude: tuple[str, ...] = ("tests/fixtures",)  # as ruff's extend-exclude
+    # The core's subpackages (CLAUDE.md §4.3): pure, sync, I/O only through ports.
+    core_packages: tuple[str, ...] = ("domain", "application", "ports")
 
     @property
     def package_dir(self) -> str:

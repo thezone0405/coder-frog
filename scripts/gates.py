@@ -25,6 +25,8 @@ import json
 import re
 import shlex
 import sys
+import tokenize
+import traceback
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -32,6 +34,7 @@ from pathlib import Path
 from typing import Any
 
 import bdd_report
+import code_rules
 import crap
 import harness_config as cfg
 import mutation_report
@@ -48,6 +51,9 @@ STAGE_CHECKS: dict[str, tuple[str, ...]] = {
     "hardener": ("lint", "mutation", "unit"),
     "qa": ("lint", "bdd", "unit"),
 }
+
+# What mutmut 3 prints (and exits 1 with) when it found nothing to mutate.
+NO_MUTANTS_MESSAGE = "could not find any test case for any mutant"
 
 # mutmut statuses (mutmut/stats.py) grouped by what they mean for the gate.
 MUTMUT_STATUSES = mutation_report.STATUSES
@@ -122,6 +128,9 @@ class Options:
     mutation_scope: str = "full"  # "full" | "changed" (D7)
     base: str | None = None  # commit the run started from; needed for "changed"
     mutant_names: tuple[str, ...] = ()  # targeted run; overrides the scope
+    # Feature files the run is about (repo-relative); None: all. The BDD check counts
+    # only their scenarios, so a run on one feature isn't failed by the others.
+    features: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -131,6 +140,11 @@ class Context:
     options: Options = field(default_factory=Options)
     on_line: LineSink | None = None  # live command output (display only)
     on_event: LineSink | None = None  # "$ command" / "-> exit 0" lines (display only)
+    # One coverage run per gate, shared by the crap and coverage checks: nothing changes
+    # the code between them (checks run one after another, no agent in between).
+    coverage_run: tuple[CommandRun, dict[str, Any] | None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def report(self, name: str) -> Path:
         """A fresh report path: the old file is deleted so it can't be read by mistake."""
@@ -162,7 +176,7 @@ def _broken_tool(name: str, run: CommandRun, tool: str) -> CheckResult | None:
         return CheckResult(
             name,
             False,
-            f"{name}: {tool} {run.status()} -> FAIL",
+            f"{name}: {tool} {run.outcome()} -> FAIL",
             {"tool_failed": tool},
             [{"tool": tool, "message": clip(run.error or run.output)}],
             [run],
@@ -179,6 +193,23 @@ def _missing_package(name: str, layout: ProjectLayout) -> CheckResult | None:
         f"{name}: {layout.package_dir} doesn't exist yet -> FAIL",
         {"package_exists": False},
     )
+
+
+def _pytest(layout: ProjectLayout) -> list[str]:
+    """pytest with the root config named explicitly. pytest otherwise takes its config
+    from the folder it's given and upwards, so a nested pytest.ini would win."""
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-c",
+        layout.config_file,
+        "--rootdir",
+        ".",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
 
 
 # --- unit ------------------------------------------------------------------------
@@ -230,26 +261,14 @@ def check_unit(ctx: Context) -> CheckResult:
             {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0},
         )
     report = ctx.report("unit.xml")
-    run = ctx.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--junitxml={report}",
-            *dirs,
-        ],
-        "unit",
-    )
+    run = ctx.run([*_pytest(layout), f"--junitxml={report}", *dirs], "unit")
     if broken := _broken_tool("unit", run, "pytest"):
         return broken
     if not report.is_file():
         return CheckResult(
             "unit",
             False,
-            f"unit: pytest wrote no report ({run.status()}) -> FAIL",
+            f"unit: pytest wrote no report ({run.outcome()}) -> FAIL",
             {"exit_code": run.exit_code},
             [{"tool": "pytest", "message": clip(run.output)}],
             [run],
@@ -257,8 +276,18 @@ def check_unit(ctx: Context) -> CheckResult:
     junit = parse_junit(report.read_text("utf-8"))
     executed = junit.tests - junit.skipped
     passed = executed - junit.failures - junit.errors
-    ok = run.exit_code == 0 and junit.failures == 0 and junit.errors == 0 and executed >= 1
+    # A skipped or xfailed test is one that doesn't run: never a pass (both are
+    # "skipped" in JUnit). The rules forbid them; this enforces it.
+    ok = (
+        run.exit_code == 0
+        and junit.failures == 0
+        and junit.errors == 0
+        and junit.skipped == 0
+        and executed >= 1
+    )
     note = " (no tests collected)" if executed == 0 else ""
+    if junit.skipped:
+        note += " (skipped and xfailed tests aren't allowed)"
     return CheckResult(
         "unit",
         ok,
@@ -339,6 +368,49 @@ def parse_import_linter(output: str) -> tuple[int, int, list[str]] | None:
     return int(match.group(1)), int(match.group(2)), sorted(_BROKEN.findall(output))
 
 
+# Comments that switch a check off for a line or a file. The rules forbid them all;
+# `# pragma: no cover` already has no effect (pyproject.toml), but it's no less a bypass.
+ESCAPE_HATCHES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Also matches the file-wide forms that ruff and flake8 accept.
+    ("noqa", re.compile(r"\bnoqa\b", re.IGNORECASE)),
+    ("type: ignore", re.compile(r"\btype:\s*ignore\b")),
+    ("mypy inline config", re.compile(r"^#\s*mypy:")),  # e.g. `# mypy: ignore-errors`
+    ("pragma", re.compile(r"\bpragma:")),
+    ("fmt: off/skip", re.compile(r"\bfmt:\s*(off|skip)\b")),
+)
+
+
+def find_escape_hatches(layout: ProjectLayout) -> list[dict[str, Any]]:
+    """Suppression comments in the code the lint check covers (comments only, read with
+    `tokenize`, so a string that mentions `noqa` doesn't count). Sorted by file, line."""
+    found: list[dict[str, Any]] = []
+    for path in code_rules.python_files(layout):
+        rel = path.relative_to(layout.root).as_posix()
+        try:
+            with path.open("rb") as handle:
+                comments = [
+                    (t.start[0], t.string)
+                    for t in tokenize.tokenize(handle.readline)
+                    if t.type == tokenize.COMMENT
+                ]
+        except (tokenize.TokenError, SyntaxError, UnicodeDecodeError):
+            continue  # ruff reports a file it can't parse
+        for line, text in comments:
+            for kind, pattern in ESCAPE_HATCHES:
+                if pattern.search(text):
+                    found.append(
+                        {
+                            "tool": "escape-hatch",
+                            "file": rel,
+                            "line": line,
+                            "code": kind,
+                            "message": f"suppression comments aren't allowed: {text.strip()}",
+                        }
+                    )
+                    break
+    return found
+
+
 def check_lint(ctx: Context) -> CheckResult:
     layout = ctx.layout
     if missing := _missing_package("lint", layout):
@@ -358,6 +430,8 @@ def check_lint(ctx: Context) -> CheckResult:
             "ruff",
             "check",
             "--no-cache",
+            "--config",
+            layout.config_file,
             "--output-format",
             "json",
             f"--output-file={ruff_report}",
@@ -371,7 +445,7 @@ def check_lint(ctx: Context) -> CheckResult:
         ruff_issues = parse_ruff(ruff_report.read_text("utf-8"), layout.root)
         findings += ruff_issues
     else:
-        problems.append(f"ruff {ruff_run.status()}")
+        problems.append(f"ruff {ruff_run.outcome()}")
 
     # `ruff format --check` has no --output-file; its JSON goes to stdout.
     format_run = ctx.run(
@@ -382,6 +456,8 @@ def check_lint(ctx: Context) -> CheckResult:
             "format",
             "--check",
             "--no-cache",
+            "--config",
+            layout.config_file,
             "--output-format",
             "json",
             *targets,
@@ -394,13 +470,15 @@ def check_lint(ctx: Context) -> CheckResult:
     try:
         unformatted = parse_ruff(format_run.output, layout.root, "ruff format")
     except json.JSONDecodeError:
-        problems.append(f"ruff format {format_run.status()}")
+        problems.append(f"ruff format {format_run.outcome()}")
         findings.append({"tool": "ruff format", "message": clip(format_run.output)})
     else:
         findings += unformatted
 
     mypy_run = ctx.run(
-        [sys.executable, "-m", "mypy", "--no-incremental", "--output", "json"], "lint"
+        # The tests too (strict, as the code they test); fixtures are excluded in pyproject.toml.
+        [sys.executable, "-m", "mypy", "--no-incremental", "--output", "json", *targets],
+        "lint",
     )
     runs.append(mypy_run)
     ctx.report("mypy.jsonl").write_text(mypy_run.output, encoding="utf-8")
@@ -412,7 +490,7 @@ def check_lint(ctx: Context) -> CheckResult:
         if mypy_run.exit_code == 1 and not mypy_errors:
             mypy_problem = "mypy failed without reporting errors"
     else:
-        mypy_problem = f"mypy {mypy_run.status()}"
+        mypy_problem = f"mypy {mypy_run.outcome()}"
     if mypy_problem:
         problems.append(mypy_problem)
         findings.append({"tool": "mypy", "message": clip(mypy_run.output)})
@@ -427,7 +505,7 @@ def check_lint(ctx: Context) -> CheckResult:
     contracts = parse_import_linter(il_run.output)
     kept = broken = 0
     if contracts is None:
-        problems.append(f"import-linter {il_run.status()}")
+        problems.append(f"import-linter {il_run.outcome()}")
         findings.append({"tool": "import-linter", "message": clip(il_run.output)})
     else:
         kept, broken, names = contracts
@@ -435,20 +513,41 @@ def check_lint(ctx: Context) -> CheckResult:
         if broken:
             findings.append({"tool": "import-linter", "message": clip(il_run.output, 4000)})
 
-    ok = not problems and not ruff_issues and not unformatted and not mypy_errors and broken == 0
+    # Static rules on what the agents wrote (code_rules.py): no suppression comments,
+    # no pytest hooks (they can rewrite results), and a pure core.
+    hatches = find_escape_hatches(layout)
+    hooks = code_rules.find_test_hooks(layout)
+    core = code_rules.find_core_violations(layout)
+    findings += hatches + hooks + core
+
+    ok = (
+        not problems
+        and not ruff_issues
+        and not unformatted
+        and not mypy_errors
+        and broken == 0
+        and not hatches
+        and not hooks
+        and not core
+    )
     tool_note = f"; tool problems: {'; '.join(problems)}" if problems else ""
     return CheckResult(
         "lint",
         ok,
         f"lint: ruff {len(ruff_issues)} issues, {len(unformatted)} unformatted, "
         f"mypy {len(mypy_errors)} errors, "
-        f"import-linter {kept} kept / {broken} broken{tool_note} -> {verdict(ok)}",
+        f"import-linter {kept} kept / {broken} broken, "
+        f"{len(hatches)} suppression comments, {len(hooks)} pytest hooks, "
+        f"{len(core)} core-rule breaches{tool_note} -> {verdict(ok)}",
         {
             "ruff_issues": len(ruff_issues),
             "unformatted": len(unformatted),
             "mypy_errors": len(mypy_errors),
             "contracts_kept": kept,
             "contracts_broken": broken,
+            "escape_hatches": len(hatches),
+            "test_hooks": len(hooks),
+            "core_violations": len(core),
             "tool_problems": problems,
         },
         findings,
@@ -467,7 +566,7 @@ def check_crap(ctx: Context) -> CheckResult:
 
     coverage: dict[str, Any] | None = None
     if layout.existing_unit_test_dirs():
-        cov_run, coverage = _run_coverage(ctx, "crap", "crap-coverage.json")
+        cov_run, coverage = _run_coverage(ctx, "crap")
         runs.append(cov_run)
         if broken := _broken_tool("crap", cov_run, "pytest --cov"):
             return broken
@@ -482,7 +581,7 @@ def check_crap(ctx: Context) -> CheckResult:
         return CheckResult(
             "crap",
             False,
-            f"crap: radon output isn't JSON ({radon_run.status()}) -> FAIL",
+            f"crap: radon output isn't JSON ({radon_run.outcome()}) -> FAIL",
             {"tool_failed": "radon"},
             [{"tool": "radon", "message": clip(radon_run.output)}],
             runs,
@@ -553,19 +652,15 @@ def _display_path(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def _run_coverage(
-    ctx: Context, check: str, report_name: str
-) -> tuple[CommandRun, dict[str, Any] | None]:
-    """pytest with line + branch coverage over the unit-test folders; the JSON report or None."""
-    report = ctx.report(report_name)
+def _run_coverage(ctx: Context, check: str) -> tuple[CommandRun, dict[str, Any] | None]:
+    """pytest with line + branch coverage over the unit-test folders; the JSON report or
+    None. Run once per context: the crap and coverage checks share it."""
+    if ctx.coverage_run is not None:
+        return ctx.coverage_run
+    report = ctx.report("coverage.json")
     run = ctx.run(
         [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
+            *_pytest(ctx.layout),
             "--cov",
             "--cov-branch",
             f"--cov-report=json:{report}",
@@ -575,6 +670,7 @@ def _run_coverage(
         check,
     )
     data = json.loads(report.read_text("utf-8")) if report.is_file() else None
+    ctx.coverage_run = (run, data)
     return run, data
 
 
@@ -600,14 +696,14 @@ def check_coverage(ctx: Context) -> CheckResult:
             f"(none of {', '.join(layout.unit_test_dirs)} exist yet) -> FAIL",
             {"coverage_min": minimum, "coverage_data": False},
         )
-    run, data = _run_coverage(ctx, "coverage", "coverage.json")
+    run, data = _run_coverage(ctx, "coverage")
     if broken := _broken_tool("coverage", run, "pytest --cov"):
         return broken
     if data is None:
         return CheckResult(
             "coverage",
             False,
-            f"coverage: pytest --cov wrote no report ({run.status()}) -> FAIL",
+            f"coverage: pytest --cov wrote no report ({run.outcome()}) -> FAIL",
             {"coverage_min": minimum, "coverage_data": False},
             [{"tool": "pytest --cov", "message": clip(run.output)}],
             [run],
@@ -858,19 +954,29 @@ def check_mutation(ctx: Context) -> CheckResult:
     findings = mutation_report.findings(full)
 
     total = len(in_scope)
+    # No mutants at all over the whole package passes, as with `changed` scope, if
+    # mutmut did look at the code (it copies the package into mutants/): code with
+    # nothing to mutate isn't the Hardener's to fix. A targeted run must match.
+    # mutmut then exits 1, saying no test covers any mutant (there are none).
+    nothing_to_mutate = (
+        total == 0
+        and not ctx.options.mutant_names
+        and (mutants_dir / layout.package_dir).is_dir()
+        and (mutmut_run.exit_code == 0 or NO_MUTANTS_MESSAGE in mutmut_run.output)
+    )
     ok = (
-        mutmut_run.exit_code == 0
+        (mutmut_run.exit_code == 0 or nothing_to_mutate)
         and results_run.exit_code == 0
-        and total >= 1
+        and (total >= 1 or nothing_to_mutate)
         and len(survivors) <= cfg.MUTATION_SURVIVORS_MAX
         and not unresolved
     )
     notes = []
-    if mutmut_run.exit_code != 0:
+    if mutmut_run.exit_code != 0 and not nothing_to_mutate:
         notes.append(f"mutmut run exit {mutmut_run.exit_code}")
         findings.append({"tool": "mutmut", "message": clip(mutmut_run.output, 4000)})
     if total == 0:
-        notes.append("no mutants in scope")
+        notes.append("nothing to mutate" if nothing_to_mutate else "no mutants in scope")
     note = f" ({'; '.join(notes)})" if notes else ""
     return CheckResult(
         "mutation",
@@ -890,6 +996,7 @@ def check_mutation(ctx: Context) -> CheckResult:
             "by_status": summary["byStatus"],
             "mutation_score": summary["mutationScorePercent"],
             "functions_with_open_mutants": summary["functionsWithOpenMutants"],
+            "nothing_to_mutate": nothing_to_mutate,
             "report": _display_path(report_path, layout.root),
         },
         findings,
@@ -910,6 +1017,11 @@ def check_bdd(ctx: Context) -> CheckResult:
     layout = ctx.layout
     features_root = layout.path(layout.features_dir)
     features = sorted(features_root.rglob("*.feature")) if features_root.is_dir() else []
+    selected = _selected_features(ctx, features)
+    ignored = frozenset(
+        p.relative_to(features_root).as_posix() for p in features if p not in selected
+    )
+    features = selected
     if not features:
         return CheckResult(
             "bdd",
@@ -952,17 +1064,17 @@ def check_bdd(ctx: Context) -> CheckResult:
     junit_report = ctx.report("bdd.xml")
     cucumber_report = ctx.report("bdd-cucumber.json")
     report_path = ctx.report("bdd-report.json")
+    # End-to-end tests run with the acceptance tests: they're QA's too, and a failure
+    # outside any scenario counts as one of QA's own problems (bdd_report).
+    test_dirs = [layout.acceptance_dir]
+    if layout.path(layout.e2e_dir).is_dir():
+        test_dirs.append(layout.e2e_dir)
     run = ctx.run(
         [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
+            *_pytest(layout),
             f"--junitxml={junit_report}",
             f"--cucumberjson={cucumber_report}",
-            layout.acceptance_dir,
+            *test_dirs,
         ],
         "bdd",
     )
@@ -972,7 +1084,7 @@ def check_bdd(ctx: Context) -> CheckResult:
         return CheckResult(
             "bdd",
             False,
-            f"bdd: pytest wrote no report ({run.status()}) -> FAIL",
+            f"bdd: pytest wrote no report ({run.outcome()}) -> FAIL",
             {"exit_code": run.exit_code},
             [{"tool": "pytest", "message": clip(paths.clean(run.output), 4000)}],
             [run],
@@ -984,11 +1096,20 @@ def check_bdd(ctx: Context) -> CheckResult:
         features_dir=layout.features_dir,
         paths=paths,
         exit_code=run.exit_code,
+        ignored_features=ignored,
     )
+    runs = [run]
+    if full["summary"]["passed"]:
+        hidden_run, hidden_passed = _run_bdd_without_product(ctx, test_dirs)
+        runs.append(hidden_run)
+        full = bdd_report.mark_passing_without_product(full, hidden_passed)
     report_path.write_text(json.dumps(full, indent=2, sort_keys=True), encoding="utf-8")
     summary = full["summary"]
+    # Narrowed to some features, pytest exits 1 for the others' failing tests; the
+    # counts below then say whether any failure is in the run's own features.
+    exit_ok = run.exit_code == 0 or (bool(ignored) and run.exit_code == 1)
     ok = (
-        run.exit_code == 0
+        exit_ok
         and summary["passed"] >= 1
         and summary["failing"] == 0
         and summary["unbound"] == 0
@@ -997,6 +1118,8 @@ def check_bdd(ctx: Context) -> CheckResult:
         and summary["junitErrors"] == 0
     )
     other = f", {summary['otherProblems']} other problems" if summary["otherProblems"] else ""
+    if ignored:
+        other += f" (only {len(features)} of {len(features) + len(ignored)} feature files)"
     return CheckResult(
         "bdd",
         ok,
@@ -1011,12 +1134,66 @@ def check_bdd(ctx: Context) -> CheckResult:
             "other_problems": summary["otherProblems"],
             "junit_failures": summary["junitFailures"],
             "junit_errors": summary["junitErrors"],
+            "passes_without_product": summary.get("passesWithoutProduct", 0),
+            "features_not_checked": sorted(ignored),
             "exit_code": run.exit_code,
             "report": _display_path(report_path, layout.root),
         },
         bdd_report.findings(full),
-        [run],
+        runs,
     )
+
+
+def _selected_features(ctx: Context, features: list[Path]) -> list[Path]:
+    """The run's feature files among `features` (all of them when it names none)."""
+    if ctx.options.features is None:
+        return features
+    known = {p.resolve(): p for p in features}
+    wanted = {ctx.layout.path(f).resolve(): f for f in ctx.options.features}
+    if outside := sorted(f for r, f in wanted.items() if r not in known):
+        raise UsageError(
+            f"feature file(s) not under {ctx.layout.features_dir}: {', '.join(outside)}"
+        )
+    return [p for p in features if p.resolve() in wanted]
+
+
+def _run_bdd_without_product(
+    ctx: Context, test_dirs: list[str]
+) -> tuple[CommandRun, set[tuple[str, str]]]:
+    """The acceptance tests again, with the product hidden: a stub package of the same
+    name comes first on the path, in this process (pytest's `pythonpath`) and in any it
+    starts (`PYTHONPATH`), and importing it fails. A scenario that still passes never
+    reaches the product. (scenario keys that passed, the command run)"""
+    layout = ctx.layout
+    stub = ctx.report_dir / "hidden-product"
+    package = stub / layout.package
+    package.mkdir(parents=True, exist_ok=True)
+    message = f"{layout.package} is hidden for this run (frog-dev gate)"
+    (package / "__init__.py").write_text(
+        f"raise ImportError({message!r})\n",
+        encoding="utf-8",
+    )
+    cucumber = ctx.report("bdd-hidden-cucumber.json")
+    run = ctx.run(
+        [
+            *_pytest(layout),
+            "-o",
+            # Relative to the rootdir: pytest splits this option on whitespace, and the
+            # repository's own path may contain spaces.
+            f"pythonpath={_display_path(stub, layout.root)}",
+            f"--cucumberjson={cucumber}",
+            *test_dirs,
+        ],
+        "bdd",
+        env_extra={"PYTHONPATH": str(stub)},
+    )
+    if run.timed_out or not cucumber.is_file():
+        return run, set()
+    try:
+        runs = bdd_report.parse_cucumber(cucumber.read_text("utf-8"), layout.features_dir)
+    except ValueError:
+        return run, set()
+    return run, bdd_report.passed_scenarios(runs)
 
 
 # --- Dispatch --------------------------------------------------------------------
@@ -1032,7 +1209,22 @@ _CHECK_FUNCTIONS: dict[str, Callable[[Context], CheckResult]] = {
 
 
 def run_check(name: str, ctx: Context) -> CheckResult:
-    return _CHECK_FUNCTIONS[name](ctx)
+    """One check. If the check itself breaks (a malformed report, an unexpected tool
+    output), that's a failed check with the error as its finding, never a crash that
+    skips the rest of the gate. Usage errors still raise."""
+    try:
+        return _CHECK_FUNCTIONS[name](ctx)
+    except UsageError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - reported as the check's result
+        return CheckResult(
+            name,
+            False,
+            f"{name}: the check itself failed ({type(exc).__name__}: {clip(str(exc), 200)}) "
+            "-> FAIL",
+            {"check_error": type(exc).__name__},
+            [{"tool": "gates", "message": clip(traceback.format_exc(), 4000)}],
+        )
 
 
 def run_stage(stage: str, ctx: Context) -> GateResult:
