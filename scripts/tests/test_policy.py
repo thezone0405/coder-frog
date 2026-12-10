@@ -26,6 +26,21 @@ CODER, CLEANER, HARDENER, QA = (ROLES[r] for r in ("coder", "cleaner", "hardener
         ".frog-dev/runs/1/run.log",
         "src/sitecustomize.py",
         "src/coder_frog/evil.pth",
+        # Nested tool config would override the root's (pytest, ruff look nearby first)
+        "tests/unit/pytest.ini",
+        "tests/acceptance/pytest.ini",
+        "tests/acceptance/.pytest.ini",
+        "tests/unit/pytest.toml",
+        "tests/unit/pyproject.toml",
+        "tests/unit/setup.cfg",
+        "tests/unit/tox.ini",
+        "src/coder_frog/ruff.toml",
+        "src/coder_frog/.ruff.toml",
+        "src/coder_frog/pyproject.toml",
+        "src/coder_frog/mypy.ini",
+        "src/coder_frog/.coveragerc",
+        "src/coder_frog/.gitignore",
+        "tests/e2e/.gitattributes",
     ],
 )
 def test_protected_paths(path: str) -> None:
@@ -137,6 +152,9 @@ class TestAllowedCommand:
             (HARDENER, f"{VENV_PYTHON} -m ruff format src/coder_frog tests/unit"),
             (CLEANER, f"{VENV_PYTHON} scripts/gates.py coverage extra"),
             (CODER, f"{VENV_PYTHON} -m pytest tests/unit/.frog-dev/runs/1/run.log"),
+            # Full mutation runs belong to the harness: names are required
+            (HARDENER, f"{VENV_PYTHON} scripts/gates.py mutation"),
+            (HARDENER, f"{VENV_PYTHON} scripts/gates.py hardener"),
         ],
     )
     def test_blocked(self, role: policy.Role, command: str) -> None:
@@ -266,6 +284,15 @@ def test_allowed_tool_rules() -> None:
     assert f"Bash({VENV_PYTHON} scripts/gates.py mutation *)" in rules
     assert f"Bash({VENV_PYTHON} scripts/gates.py hardener *)" not in rules
     assert not any(r.startswith("Edit(src") for r in rules)
+
+
+def test_the_hardener_can_only_run_targeted_mutation() -> None:
+    rules = policy.allowed_tool_rules(HARDENER)
+    assert f"Bash({VENV_PYTHON} scripts/gates.py mutation)" not in rules
+    assert f"Bash({VENV_PYTHON} scripts/gates.py hardener)" not in rules
+    mutation = next(c for c in HARDENER.commands if c.text.endswith("gates.py mutation"))
+    assert mutation.requires_args
+    assert mutation.usage.endswith("mutation <args>")
 
 
 def test_harness_settings_deny_list_matches_policy() -> None:

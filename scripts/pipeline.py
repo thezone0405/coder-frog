@@ -11,7 +11,8 @@ always gives the same sequence of steps; a test checks this.
     RunAgent      -> CheckWorkspace            (whatever the agent did or said)
     CheckWorkspace-> Gate | Fail               (violations: restored, attempt fails)
     Gate          -> Commit | RunAgent | Rework | Fail
-    Commit / Skip -> PreRun(next stage) | Done
+    Commit        -> PreRun(next stage) | Done | Fail   (the commit failed)
+    Skip          -> PreRun(next stage) | Done
     Rework        -> PreRun("coder")           (QA failed on behaviour)
 
 Standard library only.
@@ -77,7 +78,9 @@ class Done:
 
 @dataclass(frozen=True)
 class Fail:
-    reason: str  # "stage_limit" | "rework_limit" | "unrecoverable_tampering" | "error"
+    # "stage_limit" | "rework_limit" | "rework_unavailable" | "unrecoverable_tampering"
+    # | "commit_failed"
+    reason: str
     stage: str | None
     detail: str
 
@@ -127,7 +130,8 @@ class GateDone:
 
 @dataclass(frozen=True)
 class CommitDone:
-    pass
+    ok: bool = True  # False: git refused the commit; the run stops for review
+    detail: str = ""
 
 
 @dataclass(frozen=True)
@@ -247,7 +251,9 @@ def next_step(state: State, result: Result) -> State:
             return _retry_or_fail(
                 state, f"gate failed: {', '.join(gate.failed_checks) or 'unknown'}"
             )
-        case Commit(), CommitDone():
+        case Commit(), CommitDone(ok=ok, detail=detail):
+            if not ok:
+                return replace(state, step=Fail("commit_failed", state.stage, detail))
             return _next_stage(state)
         case Rework(cycle=cycle), ReworkStarted():
             return replace(

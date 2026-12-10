@@ -282,6 +282,15 @@ class Harness:
         if spec_changes and self.opts.commit:
             names = ", ".join(Path(p).name for p in spec_changes)
             done = workspace.commit_paths(self.root, spec_changes, f"docs(spec): {names}")
+            if not done.committed:
+                self.r.event(
+                    "RunFailed",
+                    f"RUN FAILED (commit_failed): couldn't commit the spec changes first: "
+                    f"{done.output.strip()}",
+                    reason="commit_failed",
+                    files=spec_changes,
+                )
+                return 1
             self.r.event(
                 "SpecCommitted",
                 f"committed spec changes first: {', '.join(spec_changes)} "
@@ -409,6 +418,16 @@ class Harness:
         return result
 
     def _pre_run(self, stage: str) -> pipeline.Result:
+        if stage == "hardener":
+            # mutmut reuses the results it stored in mutants/. They're kept between
+            # this stage's attempts only: tests and code may have changed since an
+            # earlier Hardener stage (Cleaner, rework), so a stored "killed" could be stale.
+            workspace.purge_tool_caches(self.root)
+            self.r.event(
+                "MutantsCleared",
+                "hardener: cleared mutants/ so the pre-run starts from fresh mutation results",
+                stage=stage,
+            )
         self.stage_snapshot = workspace.snapshot(self.root, exclude=(self.run_rel,))
         result = self._run_gate(stage, "pre-run")
         self.last_results = list(result.checks)
@@ -601,14 +620,10 @@ class Harness:
                 sha=done.sha,
                 files=files,
             )
-        else:
-            self.r.event(
-                "CommitFailed",
-                f"{stage}: commit failed, files left uncommitted: {done.output.strip()}",
-                stage=stage,
-                files=files,
-            )
-        return pipeline.CommitDone()
+            return pipeline.CommitDone()
+        detail = f"commit failed, files left uncommitted: {done.output.strip()}"
+        self.r.event("CommitFailed", f"{stage}: {detail}", stage=stage, files=files)
+        return pipeline.CommitDone(ok=False, detail=f"{stage}: {detail}")
 
     def _commit_message(self, stage: str, cycle: int) -> str:
         names = ", ".join(Path(f.path).name for f in self.features) or "harness run"
@@ -687,6 +702,8 @@ class Harness:
                 return "passed" if g.passed else f"failed: {', '.join(g.failed_checks)}"
             case pipeline.AgentDone(outcome=outcome):
                 return f"agent {outcome}"
+            case pipeline.CommitDone(ok=False, detail=detail):
+                return detail
             case pipeline.WorkspaceChecked(clean=clean, detail=detail):
                 return "workspace clean" if clean else f"workspace: {detail}"
         return "done"

@@ -23,7 +23,7 @@ Commands below are for Windows PowerShell. On Linux or macOS, use `.venv/bin/pyt
 
 - **Write the spec.** Put Gherkin `.feature` files in `specs/features/`. They're the only thing that says *what* gets built. Agents can't change them.
 - **Be on a working branch, not `main`.** The harness refuses to run on `main` (D1) and creates its own `frog-dev/<n>` branch from where you are.
-- **Commit or stash everything outside `specs/`.** The harness refuses to start with uncommitted changes there (D2). Uncommitted changes *inside* `specs/` are fine: the harness commits them first as `docs(spec): …`, so every run starts from a recorded spec.
+- **Commit or stash everything outside `specs/features/`.** The harness refuses to start with uncommitted changes there (D2). Uncommitted changes *inside* `specs/features/` are fine: the harness commits them first as `docs(spec): …`, so every run starts from a recorded spec.
 
 ## 3. Running it
 
@@ -53,7 +53,7 @@ Examples:
 
 ## 4. What a run does
 
-1. **Checks it may start.** It's a git repository, not on `main`, with no uncommitted changes outside `specs/`. There's at least one feature, Claude Code is installed, and, if the Hardener runs, the WSL environment matches `poetry.lock`.
+1. **Checks it may start.** It's a git repository, not on `main`, with no uncommitted changes outside `specs/features/`. There's at least one feature, Claude Code is installed, and, if the Hardener runs, the WSL environment matches `poetry.lock`.
 2. **Creates `frog-dev/<n>`.** It commits spec changes first and records the base commit.
 3. **Runs each stage:**
    - **Pre-run:** the harness runs the stage's gate first.
@@ -67,10 +67,10 @@ Examples:
 
 | Stage | Checks | Passes when |
 |---|---|---|
-| Coder | lint, unit | ruff check, ruff format, mypy strict and import-linter are clean; all unit tests pass (at least one runs) |
+| Coder | lint, unit | ruff check, ruff format, mypy strict and import-linter are clean, with no suppression comments; all unit tests pass (at least one runs, none skipped or xfailed) |
 | Cleaner | lint, crap, coverage, unit | as above, plus every function's CRAP ≤ 7 and 100% line and branch coverage |
 | Hardener | lint, mutation, unit | as above, plus no surviving or unresolved mutant |
-| QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing |
+| QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing, and the tests in `tests/e2e/` passing |
 
 **Guards around every agent:**
 - It can only edit its own folders and run its own listed commands. Anything else is refused as it happens, through Claude Code's permission rules and the guard hook.
@@ -123,8 +123,9 @@ What an agent *says* is shown and recorded, but it never decides anything and ne
 | `rework_limit` | QA still failed after the last rework cycle. |
 | `rework_unavailable` | QA failed on behaviour, but the run had no Coder stage. |
 | `unrecoverable_tampering` | An agent changed a git-ignored file or git internals; nothing was restored. Check those files by hand. |
+| `commit_failed` | git refused a commit (e.g. a hook rejected it). The stage's files are left uncommitted; the event says why. |
 
-Stages that passed before the failure are already committed on the branch. The failing stage's work is left uncommitted, so you can see exactly what it tried with `git status` and `git diff`. Before the next run, commit or discard it. A new run refuses uncommitted changes outside `specs/`.
+Stages that passed before the failure are already committed on the branch. The failing stage's work is left uncommitted, so you can see exactly what it tried with `git status` and `git diff`. Before the next run, commit or discard it. A new run refuses uncommitted changes outside `specs/features/`.
 
 ## 7. Running the gates by hand
 

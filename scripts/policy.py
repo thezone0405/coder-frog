@@ -35,20 +35,25 @@ PROTECTED: tuple[str, ...] = (
     "**/CLAUDE.md",
     "README.md",
     "LICENSE",
-    # Packaging and tool configuration: what defines the gates
-    "pyproject.toml",
+    # Packaging and tool configuration: what defines the gates. At any depth: pytest
+    # takes its config from the folder it's given and upwards, and ruff uses the
+    # closest config to each file, so a nested one would override the root's.
+    "**/pyproject.toml",
     "poetry.lock",
-    ".importlinter",
-    "setup.cfg",
-    "tox.ini",
-    "pytest.ini",
-    "mypy.ini",
-    ".mypy.ini",
-    "ruff.toml",
-    ".ruff.toml",
-    ".coveragerc",
-    ".gitignore",
-    ".gitattributes",
+    "**/.importlinter",
+    "**/setup.cfg",
+    "**/tox.ini",
+    "**/pytest.ini",
+    "**/.pytest.ini",
+    "**/pytest.toml",
+    "**/.pytest.toml",
+    "**/mypy.ini",
+    "**/.mypy.ini",
+    "**/ruff.toml",
+    "**/.ruff.toml",
+    "**/.coveragerc",
+    "**/.gitignore",
+    "**/.gitattributes",
     # The harness itself and its settings
     "scripts/**",
     ".claude/**",
@@ -104,6 +109,16 @@ class Command:
     # True: extra arguments may follow (checked by `_safe_extra_args`).
     takes_args: bool = False
     purpose: str = ""
+    # True: at least one argument must follow (e.g. mutant names, so an agent
+    # can't start a full mutation run, which only the harness runs).
+    requires_args: bool = False
+
+    @property
+    def usage(self) -> str:
+        """The command as shown to agents: `<args>` required, `[args]` optional."""
+        if self.requires_args:
+            return f"{self.text} <args>"
+        return self.text + (" [args]" if self.takes_args else "")
 
     @property
     def tokens(self) -> tuple[str, ...]:
@@ -117,8 +132,11 @@ class Role:
     commands: tuple[Command, ...]
 
 
-def _gate(stage: str, purpose: str, takes_args: bool = False) -> Command:
-    return Command(f"{VENV_PYTHON} scripts/gates.py {stage}", takes_args, purpose)
+def _gate(
+    stage: str, purpose: str, takes_args: bool = False, requires_args: bool = False
+) -> Command:
+    text = f"{VENV_PYTHON} scripts/gates.py {stage}"
+    return Command(text, takes_args or requires_args, purpose, requires_args)
 
 
 _PYTEST = Command(
@@ -172,8 +190,14 @@ ROLES: dict[str, Role] = {
             _UNIT,
             _ruff_format(*(t.removesuffix("/**") for t in _TESTS)),
             _gate("lint", "ruff check, ruff format --check, mypy and import-linter"),
-            _gate("mutation", "mutmut in WSL (all, or the given mutant names)", True),
-            _gate("hardener", "the exact gate for your stage"),
+            # Targeted runs only: full mutation runs (the Hardener's pre-run and gate)
+            # belong to the harness, never to an agent (scripts/CLAUDE.md §8.6).
+            _gate(
+                "mutation",
+                "mutmut on the given mutant names only "
+                "(e.g. coder_frog.domain.config.x_load__mutmut_3)",
+                requires_args=True,
+            ),
         ),
     ),
     "qa": Role(
@@ -353,7 +377,7 @@ def allowed_command(role: Role, command: str) -> Command | None:
     for cmd in role.commands:
         prefix = cmd.tokens
         if tokens == prefix:
-            return cmd
+            return None if cmd.requires_args else cmd
         if (
             cmd.takes_args
             and tokens[: len(prefix)] == prefix
@@ -374,7 +398,8 @@ def allowed_tool_rules(role: Role) -> list[str]:
     rules = ["Read", "Glob", "Grep"]
     rules += [f"Edit({glob})" for glob in role.write_scope]
     for cmd in role.commands:
-        rules.append(f"Bash({cmd.text})")
+        if not cmd.requires_args:
+            rules.append(f"Bash({cmd.text})")
         if cmd.takes_args:
             rules.append(f"Bash({cmd.text} *)")
     return rules

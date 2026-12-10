@@ -111,7 +111,10 @@ class ProjectLayout:
     tests_dir: str = "tests"
     unit_test_dirs: tuple[str, ...] = ("tests/unit", "tests/contract", "tests/replay")
     acceptance_dir: str = "tests/acceptance"
+    e2e_dir: str = "tests/e2e"  # run by the QA gate with the acceptance tests
     features_dir: str = "specs/features"
+    config_file: str = "pyproject.toml"  # passed explicitly to pytest and ruff
+    lint_exclude: tuple[str, ...] = ("tests/fixtures",)  # as ruff's extend-exclude
 
     @property
     def package_dir(self) -> str:

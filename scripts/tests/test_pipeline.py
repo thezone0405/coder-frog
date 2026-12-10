@@ -120,6 +120,12 @@ def test_unrecoverable_tampering_stops_the_run() -> None:
     assert steps[-1] == p.Fail("unrecoverable_tampering", "coder", ".git/hooks/pre-commit changed")
 
 
+def test_a_failed_commit_stops_the_run() -> None:
+    failed = p.CommitDone(ok=False, detail="coder: commit failed: hook rejected it")
+    steps = play([p.PreRunDone(fail("unit")), *attempt(PASS), failed])
+    assert steps[-1] == p.Fail("commit_failed", "coder", "coder: commit failed: hook rejected it")
+
+
 def test_qa_fixes_its_own_problems() -> None:
     to_qa = [p.PreRunDone(fail("bdd", bdd_unbound=2))]
     for gate in (fail("bdd", bdd_unbound=1), fail("bdd", bdd_other=1), fail("lint")):

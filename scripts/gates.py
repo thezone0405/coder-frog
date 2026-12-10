@@ -25,6 +25,7 @@ import json
 import re
 import shlex
 import sys
+import tokenize
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -181,6 +182,23 @@ def _missing_package(name: str, layout: ProjectLayout) -> CheckResult | None:
     )
 
 
+def _pytest(layout: ProjectLayout) -> list[str]:
+    """pytest with the root config named explicitly. pytest otherwise takes its config
+    from the folder it's given and upwards, so a nested pytest.ini would win."""
+    return [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-c",
+        layout.config_file,
+        "--rootdir",
+        ".",
+        "-q",
+        "-p",
+        "no:cacheprovider",
+    ]
+
+
 # --- unit ------------------------------------------------------------------------
 
 
@@ -230,19 +248,7 @@ def check_unit(ctx: Context) -> CheckResult:
             {"tests": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0},
         )
     report = ctx.report("unit.xml")
-    run = ctx.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
-            f"--junitxml={report}",
-            *dirs,
-        ],
-        "unit",
-    )
+    run = ctx.run([*_pytest(layout), f"--junitxml={report}", *dirs], "unit")
     if broken := _broken_tool("unit", run, "pytest"):
         return broken
     if not report.is_file():
@@ -257,8 +263,18 @@ def check_unit(ctx: Context) -> CheckResult:
     junit = parse_junit(report.read_text("utf-8"))
     executed = junit.tests - junit.skipped
     passed = executed - junit.failures - junit.errors
-    ok = run.exit_code == 0 and junit.failures == 0 and junit.errors == 0 and executed >= 1
+    # A skipped or xfailed test is one that doesn't run: never a pass (both are
+    # "skipped" in JUnit). The rules forbid them; this enforces it.
+    ok = (
+        run.exit_code == 0
+        and junit.failures == 0
+        and junit.errors == 0
+        and junit.skipped == 0
+        and executed >= 1
+    )
     note = " (no tests collected)" if executed == 0 else ""
+    if junit.skipped:
+        note += " (skipped and xfailed tests aren't allowed)"
     return CheckResult(
         "unit",
         ok,
@@ -339,6 +355,66 @@ def parse_import_linter(output: str) -> tuple[int, int, list[str]] | None:
     return int(match.group(1)), int(match.group(2)), sorted(_BROKEN.findall(output))
 
 
+# Comments that switch a check off for a line or a file. The rules forbid them all;
+# `# pragma: no cover` already has no effect (pyproject.toml), but it's no less a bypass.
+ESCAPE_HATCHES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Also matches the file-wide forms that ruff and flake8 accept.
+    ("noqa", re.compile(r"\bnoqa\b", re.IGNORECASE)),
+    ("type: ignore", re.compile(r"\btype:\s*ignore\b")),
+    ("mypy inline config", re.compile(r"^#\s*mypy:")),  # e.g. `# mypy: ignore-errors`
+    ("pragma", re.compile(r"\bpragma:")),
+    ("fmt: off/skip", re.compile(r"\bfmt:\s*(off|skip)\b")),
+)
+
+
+def _python_files(layout: ProjectLayout) -> list[Path]:
+    """Every .py file the lint check covers, sorted; tool caches and excluded folders left out."""
+    files: list[Path] = []
+    for top in (layout.package_dir, layout.tests_dir):
+        base = layout.path(top)
+        if not base.is_dir():
+            continue
+        for path in base.rglob("*.py"):
+            rel = path.relative_to(layout.root).as_posix()
+            if "__pycache__" in rel.split("/"):
+                continue
+            if any(rel.startswith(d.rstrip("/") + "/") for d in layout.lint_exclude):
+                continue
+            files.append(path)
+    return sorted(files)
+
+
+def find_escape_hatches(layout: ProjectLayout) -> list[dict[str, Any]]:
+    """Suppression comments in the code the lint check covers (comments only, read with
+    `tokenize`, so a string that mentions `noqa` doesn't count). Sorted by file, line."""
+    found: list[dict[str, Any]] = []
+    for path in _python_files(layout):
+        rel = path.relative_to(layout.root).as_posix()
+        try:
+            with path.open("rb") as handle:
+                comments = [
+                    (t.start[0], t.string)
+                    for t in tokenize.tokenize(handle.readline)
+                    if t.type == tokenize.COMMENT
+                ]
+        except (tokenize.TokenError, SyntaxError, UnicodeDecodeError):
+            continue  # ruff reports a file it can't parse
+        for line, text in comments:
+            for kind, pattern in ESCAPE_HATCHES:
+                if pattern.search(text):
+                    found.append(
+                        {
+                            "tool": "escape-hatch",
+                            "file": rel,
+                            "line": line,
+                            "code": kind,
+                            "message": f"suppression comments aren't allowed: {text.strip()}",
+                        }
+                    )
+                    break
+    return found
+
+
 def check_lint(ctx: Context) -> CheckResult:
     layout = ctx.layout
     if missing := _missing_package("lint", layout):
@@ -358,6 +434,8 @@ def check_lint(ctx: Context) -> CheckResult:
             "ruff",
             "check",
             "--no-cache",
+            "--config",
+            layout.config_file,
             "--output-format",
             "json",
             f"--output-file={ruff_report}",
@@ -382,6 +460,8 @@ def check_lint(ctx: Context) -> CheckResult:
             "format",
             "--check",
             "--no-cache",
+            "--config",
+            layout.config_file,
             "--output-format",
             "json",
             *targets,
@@ -435,20 +515,32 @@ def check_lint(ctx: Context) -> CheckResult:
         if broken:
             findings.append({"tool": "import-linter", "message": clip(il_run.output, 4000)})
 
-    ok = not problems and not ruff_issues and not unformatted and not mypy_errors and broken == 0
+    hatches = find_escape_hatches(layout)
+    findings += hatches
+
+    ok = (
+        not problems
+        and not ruff_issues
+        and not unformatted
+        and not mypy_errors
+        and broken == 0
+        and not hatches
+    )
     tool_note = f"; tool problems: {'; '.join(problems)}" if problems else ""
     return CheckResult(
         "lint",
         ok,
         f"lint: ruff {len(ruff_issues)} issues, {len(unformatted)} unformatted, "
         f"mypy {len(mypy_errors)} errors, "
-        f"import-linter {kept} kept / {broken} broken{tool_note} -> {verdict(ok)}",
+        f"import-linter {kept} kept / {broken} broken, "
+        f"{len(hatches)} suppression comments{tool_note} -> {verdict(ok)}",
         {
             "ruff_issues": len(ruff_issues),
             "unformatted": len(unformatted),
             "mypy_errors": len(mypy_errors),
             "contracts_kept": kept,
             "contracts_broken": broken,
+            "escape_hatches": len(hatches),
             "tool_problems": problems,
         },
         findings,
@@ -560,12 +652,7 @@ def _run_coverage(
     report = ctx.report(report_name)
     run = ctx.run(
         [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
+            *_pytest(ctx.layout),
             "--cov",
             "--cov-branch",
             f"--cov-report=json:{report}",
@@ -952,17 +1039,17 @@ def check_bdd(ctx: Context) -> CheckResult:
     junit_report = ctx.report("bdd.xml")
     cucumber_report = ctx.report("bdd-cucumber.json")
     report_path = ctx.report("bdd-report.json")
+    # End-to-end tests run with the acceptance tests: they're QA's too, and a failure
+    # outside any scenario counts as one of QA's own problems (bdd_report).
+    test_dirs = [layout.acceptance_dir]
+    if layout.path(layout.e2e_dir).is_dir():
+        test_dirs.append(layout.e2e_dir)
     run = ctx.run(
         [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-q",
-            "-p",
-            "no:cacheprovider",
+            *_pytest(layout),
             f"--junitxml={junit_report}",
             f"--cucumberjson={cucumber_report}",
-            layout.acceptance_dir,
+            *test_dirs,
         ],
         "bdd",
     )

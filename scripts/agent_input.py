@@ -369,8 +369,6 @@ def build_input(
         rework_results=tuple(check_dict(r) for r in rework_results if not r.passed),
         budget_chars=budget_chars or cfg.AGENT_INPUT_BUDGET_CHARS[role],
         write_scope=policy_role.write_scope,
-        commands=tuple(
-            (c.text + (" [args]" if c.takes_args else ""), c.purpose) for c in policy_role.commands
-        ),
+        commands=tuple((c.usage, c.purpose) for c in policy_role.commands),
         changed_files=tuple(sorted(changed_files)),
     )

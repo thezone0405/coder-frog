@@ -74,6 +74,33 @@ def test_stale_report_is_never_read(sample_project: Build) -> None:
     assert result.figures["tests"] == 3
 
 
+@pytest.mark.parametrize(
+    "marker",
+    ["@pytest.mark.skip", '@pytest.mark.xfail(reason="later")'],
+)
+def test_unit_fails_on_skipped_or_xfailed_tests(sample_project: Build, marker: str) -> None:
+    test = f"import pytest\n\n\n{marker}\ndef test_later() -> None:\n    assert 1 == 2\n"
+    root = sample_project({"tests/unit/test_more.py": test})
+    result = gates.check_unit(ctx_for(root))
+    assert not result.passed
+    assert result.figures["skipped"] == 1
+    assert result.figures["failed"] == 0
+    assert "aren't allowed" in result.summary
+
+
+def test_unit_ignores_a_nested_pytest_config(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "tests/unit/test_more.py": "def test_wrong() -> None:\n    assert 1 == 2\n",
+            # Would deselect the failing test if pytest took its config from tests/unit/
+            "tests/unit/pytest.ini": '[pytest]\naddopts = -k "not test_wrong"\n',
+        }
+    )
+    result = gates.check_unit(ctx_for(root))
+    assert not result.passed
+    assert result.figures["failed"] == 1
+
+
 # --- lint ----------------------------------------------------------------------
 
 
@@ -125,6 +152,55 @@ def test_lint_without_package(sample_project: Build, tmp_path: Path) -> None:
     )
     assert not result.passed
     assert "doesn't exist yet" in result.summary
+
+
+def test_lint_ignores_a_nested_ruff_config(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "src/sample_pkg/extra.py": "import os\n",
+            "src/sample_pkg/ruff.toml": '[lint]\nignore = ["ALL"]\n',
+        }
+    )
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["ruff_issues"] >= 1  # the unused `os`
+
+
+@pytest.mark.parametrize(
+    ("comment", "kind"),
+    [
+        ("x = 1  # noqa: F841", "noqa"),
+        ("# ruff: noqa", "noqa"),
+        ("x: int = 'a'  # type: ignore[assignment]", "type: ignore"),
+        ("# mypy: ignore-errors", "mypy inline config"),
+        ("x = 1  # pragma: no cover", "pragma"),
+        ("# fmt: off", "fmt: off/skip"),
+    ],
+)
+def test_suppression_comments_are_found(tmp_path: Path, comment: str, kind: str) -> None:
+    layout = ProjectLayout(root=tmp_path, package="pkg")
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    source = f'"""noqa in a docstring is fine."""\n{comment}\n'
+    (tmp_path / "src" / "pkg" / "m.py").write_text(source)
+    found = gates.find_escape_hatches(layout)
+    assert [(f["file"], f["line"], f["code"]) for f in found] == [("src/pkg/m.py", 2, kind)]
+
+
+def test_suppression_scan_skips_fixtures_and_strings(tmp_path: Path) -> None:
+    layout = ProjectLayout(root=tmp_path, package="pkg")
+    (tmp_path / "src" / "pkg").mkdir(parents=True)
+    (tmp_path / "src" / "pkg" / "m.py").write_text('TEXT = "# noqa  # type: ignore"\n')
+    (tmp_path / "tests" / "fixtures").mkdir(parents=True)
+    (tmp_path / "tests" / "fixtures" / "f.py").write_text("x = 1  # noqa\n")
+    assert gates.find_escape_hatches(layout) == []
+
+
+def test_lint_fails_on_a_suppression_comment(sample_project: Build) -> None:
+    root = sample_project({"src/sample_pkg/extra.py": "import os  # noqa: F401\n"})
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["escape_hatches"] == 1
+    assert result.figures["ruff_issues"] == 0  # the noqa did silence ruff
 
 
 # --- crap ----------------------------------------------------------------------
@@ -326,6 +402,20 @@ def test_bdd_passes_when_every_scenario_is_bound(sample_project: Build) -> None:
     result = gates.check_bdd(ctx_for(root))
     assert result.passed, result.summary + str(result.findings)
     assert result.figures["passed"] == 2
+
+
+def test_bdd_gate_runs_the_e2e_tests_too(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "tests/acceptance/test_classify.py": STEPS.format(extra=ZERO_BOUND),
+            "tests/e2e/test_cli.py": "def test_end_to_end() -> None:\n    assert 1 == 2\n",
+        }
+    )
+    result = gates.check_bdd(ctx_for(root))
+    assert not result.passed
+    assert result.figures["passed"] == 2  # every scenario still passes
+    assert result.figures["other_problems"] == 1  # the e2e failure: QA's to fix
 
 
 def test_bdd_reports_unbound_scenarios(sample_project: Build) -> None:

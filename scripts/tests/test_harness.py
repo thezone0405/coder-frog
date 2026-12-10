@@ -417,6 +417,25 @@ def test_reaching_the_limit_fails_and_commits_nothing(project: Path, run_harness
     assert any("RUN FAILED (stage_limit)" in line for line in lines)
 
 
+def test_a_failed_commit_stops_the_run(project: Path, run_harness: Any) -> None:
+    hook = project / ".git" / "hooks" / "pre-commit"
+    hook.write_text("#!/bin/sh\necho 'rejected by the pre-commit hook' >&2\nexit 1\n")
+    hook.chmod(0o755)
+    base = git_out(project, "rev-parse", "HEAD")
+    runs = {"coder": [agent(("tests/unit/test_core.py", UNIT_TEST))]}
+    code, lines = run_harness(project, runs, stages=("coder", "cleaner"))
+
+    assert code == 1, "\n".join(lines)
+    assert git_out(project, "rev-parse", "HEAD") == base
+    assert "tests/unit/test_core.py" in workspace.dirty_paths(project)  # left for review
+    found = types(project)
+    assert "CommitFailed" in found
+    assert not any(e["type"] == "Step" and "cleaner" in e["message"] for e in events(project))
+    failed = next(e for e in events(project) if e["type"] == "RunFailed")
+    assert failed["reason"] == "commit_failed"
+    assert "rejected by the pre-commit hook" in failed["detail"]
+
+
 def test_cleaner_is_skipped_when_the_pre_run_already_passes(
     project: Path, run_harness: Any
 ) -> None:

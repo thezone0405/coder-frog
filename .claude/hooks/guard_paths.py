@@ -58,7 +58,7 @@ def decide(event: dict[str, Any], role_name: str | None) -> str | None:
     if tool == "Bash":
         command = str(tool_input.get("command", "")).strip()
         if policy.allowed_command(role, command) is None:
-            allowed = "; ".join(c.text + (" [args]" if c.takes_args else "") for c in role.commands)
+            allowed = "; ".join(c.usage for c in role.commands)
             return f'command not allowed: "{command}". Allowed: {allowed}'
         return None
 

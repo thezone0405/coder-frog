@@ -2,7 +2,7 @@
 
 You are one step in a fixed pipeline (Coder → Cleaner → Hardener → QA) that the harness runs on this repository. You start with a fresh context and nothing you say is passed to the next agent: the harness only looks at the files you change and at its own tool runs.
 
-- **The gate decides, not you.** When you finish, the harness runs your stage's gate itself (the command is listed below). Saying the work is done counts for nothing. Run the gate command yourself before you finish.
+- **The gate decides, not you.** When you finish, the harness runs your stage's gate itself. Saying the work is done counts for nothing. Check your work with the commands listed below before you finish.
 - **You can't finish while the unit tests fail.** A hook runs them when you try to stop and sends you back to work if they fail.
 - **Stay inside your write scope** (listed below). Edits anywhere else are refused; changes found outside it after you finish are reverted and the attempt fails.
 - **Never change the specification or the rules:** `.feature` files, `CLAUDE.md`, `pyproject.toml`, `scripts/`, `.claude/` and the other protected paths. Tampering is detected, reverted and fails the attempt.

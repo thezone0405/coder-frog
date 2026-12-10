@@ -101,6 +101,21 @@ Out of scope for the harness: `src/coder_frog/` and `tests/` are product code. T
 - [x] Gates run in-process with a per-step report folder under the run
 - [x] Tests: the decision table (`test_pipeline.py`) and whole runs with a scripted fake agent on a throwaway project with real gates (`test_harness.py`): pass, retry with fresh facts (never the agent's words), tampering and out-of-scope changes undone, unrecoverable change, limit reached, Cleaner skipped, QA, `--no-commit`, refusals, spec commit, run numbering
 
+## G. Gate-bypass review (2026-12-10)
+
+Batch 1, done (branch `fix/harness-gate-bypasses`):
+- [x] Tool config protected at any depth (`**/pytest.ini`, `**/ruff.toml`, `**/pyproject.toml`, …), and pytest and ruff get the root `pyproject.toml` explicitly (`-c … --rootdir .`, `--config …`). A nested `ruff.toml` silenced lint and a nested `pytest.ini` replaced pytest's config (both shown in a scratch project).
+- [x] The unit gate fails on skipped and xfailed tests; lint fails on suppression comments (`gates.find_escape_hatches`: `noqa`, `type: ignore`, `# mypy:`, `pragma`, `fmt: off/skip`).
+- [x] `mutants/` is cleared at each Hardener pre-run, so stored mutmut results never outlive the tests they came from.
+- [x] The Hardener can't start a full mutation run: `gates.py hardener` is gone from its commands and `mutation` requires mutant names (`Command.requires_args`). `_rules.md` no longer tells every agent to run its gate.
+- [x] A failed commit (stage or spec) fails the run (`commit_failed`) instead of carrying on to "RUN DONE".
+- [x] The QA gate also runs `tests/e2e/`; a failure there is one of QA's own problems.
+
+Still open:
+- [ ] Batch 2: agent infrastructure failures (could not start, crashed with no turns) end the run (`Fail("error")`) instead of using up attempts and full gate runs; unhandled exceptions record `RunFailed` and the summary; report-parsing errors become failed checks; `--feature` narrows the QA gate or is refused with QA.
+- [ ] Batch 3: check protected files, read-only files and git internals after every gate too (gates run agent-written tests), compared with the run's base, not the last snapshot; decide on committing without repository hooks. Reject pytest hook implementations and `MUTANT_UNDER_TEST` in agent-writable files: a `conftest.py` hook can turn failures into passes (shown in a scratch project).
+- [ ] Agent-written code runs unsandboxed (tests can read run records, write outside the repo, use the network). Needs a sandbox; moving run records outside the workspace is a partial step.
+
 ## F. Inputs and setup
 
 - [ ] First spec in `specs/features/`, written by a human. Suggested first slice: `frog validate`.

@@ -205,7 +205,7 @@ def test_paths_and_commands_come_from_policy() -> None:
         assert f"- {glob}" in text
     for command in policy.ROLES["hardener"].commands:
         assert f"`{command.text}" in text
-    assert "scripts/gates.py mutation [args]" in text
+    assert "scripts/gates.py mutation <args>" in text  # names required
     assert "- x/mutation-report.json" in text
     assert "Protected (never change): **/*.feature" in text
 
