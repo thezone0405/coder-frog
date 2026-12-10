@@ -274,8 +274,30 @@ def report(
     features_dir: str,
     paths: Paths,
     exit_code: int | None,
+    ignored_features: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
-    """The full BDD report: every expected scenario with its runs. No timestamps; sorted."""
+    """The full BDD report: every expected scenario with its runs. No timestamps; sorted.
+
+    Scenarios of `ignored_features` (feature files the run isn't about) are left out
+    altogether: neither reported nor counted, and their tests' failures aren't
+    problems of this run.
+    """
+    ignored_cases = {
+        case.test_id
+        for (f, _), rs in runs.items()
+        if f in ignored_features
+        for r in rs
+        if (case := _case_for(r, cases)) is not None
+    }
+    # A test that failed before its scenario started (a step with no definition) has
+    # no cucumber entry; pytest-bdd's error names the feature file instead.
+    ignored_cases |= {
+        c.test_id
+        for c in cases
+        if _names_feature(f"{c.message}\n{c.text}", ignored_features, features_dir)
+    }
+    runs = {k: rs for k, rs in runs.items() if k[0] not in ignored_features}
+    cases = [c for c in cases if c.test_id not in ignored_cases]
     scenarios = []
     for feature, name, line in sorted(expected):
         scenario_runs = runs.get((feature, name), [])
@@ -323,6 +345,7 @@ def report(
     return {
         "tool": "pytest-bdd (cucumber JSON + JUnit XML)",
         "featuresDir": features_dir,
+        "ignoredFeatures": sorted(ignored_features),
         "summary": {
             "scenarios": len(scenarios),
             "passed": counts["passed"],
@@ -336,6 +359,15 @@ def report(
         "scenarios": scenarios,
         "otherProblems": other,
     }
+
+
+def _names_feature(text: str, features: frozenset[str], features_dir: str) -> bool:
+    """Whether pytest-bdd's error text says it's about one of `features`."""
+    if not features:
+        return False
+    text = text.replace("\\", "/")
+    base = features_dir.rstrip("/")
+    return any(f'{base}/{f}"' in text for f in features)  # absolute or relative path
 
 
 def passed_scenarios(runs: dict[tuple[str, str], list[Run]]) -> set[tuple[str, str]]:

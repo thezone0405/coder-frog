@@ -88,6 +88,10 @@ strict = true
 warn_unreachable = true
 files = ["src/coder_frog"]
 mypy_path = "src"
+# The harness's lint also checks tests/: modules named by path, so test files with the
+# same name in different folders don't clash; fixtures are test data.
+explicit_package_bases = true
+exclude = ["^tests/fixtures/"]
 plugins = ["pydantic.mypy"]
 
 [tool.importlinter]
@@ -97,12 +101,14 @@ include_external_packages = true
 [[tool.importlinter.contracts]]
 name = "Hexagonal layers: dependencies point inward (CLAUDE.md 4.1)"
 type = "layers"
+# In parentheses: optional, so lint passes before every layer exists. The core
+# packages must exist anyway: the forbidden contracts below name them.
 layers = [
-    "coder_frog.bootstrap",
-    "coder_frog.adapters",
-    "coder_frog.application",
-    "coder_frog.ports",
-    "coder_frog.domain",
+    "(coder_frog.bootstrap)",
+    "(coder_frog.adapters)",
+    "(coder_frog.application)",
+    "(coder_frog.ports)",
+    "(coder_frog.domain)",
 ]
 
 [[tool.importlinter.contracts]]

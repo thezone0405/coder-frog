@@ -719,3 +719,90 @@ def test_a_timed_out_wsl_command_leaves_nothing_running(tmp_path: Path) -> None:
         check=True,
     )
     assert left.stdout.strip() == ""
+
+
+# --- lint checks the tests' types too -------------------------------------------------
+
+
+def test_lint_type_checks_the_tests(sample_project: Build) -> None:
+    root = sample_project({"tests/unit/test_untyped.py": "def test_x():\n    assert True\n"})
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert any(
+        f.get("tool") == "mypy" and f.get("file", "").startswith("tests/unit/")
+        for f in result.findings
+    ), result.findings
+
+
+# --- one coverage run for the Cleaner gate ----------------------------------------------
+
+
+def test_crap_and_coverage_share_one_test_run(sample_project: Build) -> None:
+    ctx = ctx_for(sample_project())
+    crap_result = gates.check_crap(ctx)
+    coverage_result = gates.check_coverage(ctx)
+    cov_runs = {
+        id(c) for r in (crap_result, coverage_result) for c in r.commands if "--cov" in c.argv
+    }
+    assert len(cov_runs) == 1
+
+
+# --- --feature narrows the BDD check -----------------------------------------------------
+
+OTHER_FEATURE = """Feature: Other
+  Scenario: Not built yet
+    Given the number 5
+    Then it is "five"
+"""
+OTHER_STEPS = """\
+from pytest_bdd import scenario
+
+
+@scenario("other.feature", "Not built yet")
+def test_other() -> None:
+    pass
+"""
+
+
+def test_bdd_counts_only_the_runs_features(sample_project: Build) -> None:
+    root = sample_project(
+        {
+            "specs/features/classify.feature": FEATURE,
+            "specs/features/other.feature": OTHER_FEATURE,
+            "tests/acceptance/test_classify.py": STEPS.format(extra=ZERO_BOUND),
+            "tests/acceptance/test_other.py": OTHER_STEPS,
+        }
+    )
+    everything = gates.check_bdd(ctx_for(root))
+    assert not everything.passed  # "Not built yet" fails
+
+    narrowed = gates.check_bdd(ctx_for(root, features=("specs/features/classify.feature",)))
+    assert narrowed.passed, narrowed.summary + str(narrowed.findings)
+    assert narrowed.figures["scenarios"] == 2
+    assert narrowed.figures["features_not_checked"] == ["other.feature"]
+    assert "only 1 of 2 feature files" in narrowed.summary
+
+
+def test_bdd_refuses_a_feature_outside_the_features_folder(sample_project: Build) -> None:
+    root = sample_project(
+        {"specs/features/classify.feature": FEATURE, "elsewhere.feature": FEATURE}
+    )
+    with pytest.raises(gates.UsageError):
+        gates.check_bdd(ctx_for(root, features=("elsewhere.feature",)))
+
+
+@needs_mutmut
+def test_code_with_nothing_to_mutate_passes(sample_project: Build) -> None:
+    protocol_only = (
+        "from typing import Protocol\n\n\nclass Clock(Protocol):\n    def now(self) -> str: ...\n"
+    )
+    test = (
+        "from sample_pkg.core import Clock\n\n\n"
+        'def test_clock() -> None:\n    assert Clock.__name__ == "Clock"\n'
+    )
+    root = sample_project(
+        {"src/sample_pkg/core.py": protocol_only, "tests/unit/test_core.py": test}
+    )
+    result = gates.check_mutation(ctx_for(root))
+    assert result.passed, result.summary
+    assert result.figures["nothing_to_mutate"] is True

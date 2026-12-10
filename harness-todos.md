@@ -20,7 +20,7 @@ Progress tracker for the dev-only harness described in `scripts/CLAUDE.md`. Tick
 | D5 | Record everything, but no `replay` command for the internal harness. Replay is a product feature of `frog`. |
 | D6 | Timeouts detect a stuck agent, not a slow one: an idle timeout, a separate limit per tool call, and a generous overall limit. Full mutation runs are done by the harness, outside any agent. See "Timeouts" below. |
 | D7 | Mutation gate scope is set by `--mutation-scope full\|changed`, default `full` (the whole `src/coder_frog/` package). `changed` mutates only the source files changed since the run's base commit, the point where its `frog-dev/<n>` branch started. |
-| D8 | A failed QA gate is QA's to fix (QA retries, up to its limit) when QA's own work is at fault: lint fails, a scenario isn't bound to a test, or something fails outside any scenario (e.g. a collection error). Otherwise (bound scenarios fail, or unit tests fail) it's the product's behaviour: rework from the Coder (≤ 5 cycles). Without a Coder stage in the run, that ends the run. |
+| D8 | A failed QA gate is QA's to fix (QA retries, up to its limit) when QA's own work is at fault: lint fails, a scenario isn't bound to a test, or something fails outside any scenario (e.g. a collection error). Otherwise (bound scenarios fail, or unit tests fail) it's the product's behaviour: rework from the Coder (≤ 5 cycles). Without a Coder stage in the run, that ends the run. Amended 2026-12-10 (L4): failing unit tests always mean rework, whatever else failed (QA can't change the code or the unit tests); a BDD failure with no failing scenario (e.g. exit code only) is QA's. |
 
 ## A. Tool configuration (human-owned, protected)
 
@@ -119,7 +119,19 @@ Still open:
 - [x] M2: git-ignored files created during the run are removed (after each agent and before each gate) instead of stopping the run; in `.venv/` or `.claude/` they also fail the attempt (`policy.SENSITIVE_IGNORED`). Only a change to an ignored file that existed at run start is unrecoverable.
 - [x] M3: an agent that never got going (couldn't start, or crashed or failed with no tool call) stops the run (`agent_unavailable`) instead of using up attempts and full gate runs (D4 amended).
 - [x] M4: an exception or Ctrl+C in the harness records `HarnessError` (with the traceback), `RunFailed` (`error` / `interrupted`) and the summary; the agent's and commands' process trees are killed on interrupt; a check that breaks (`gates.run_check`) is a failed check with the traceback as its finding.
-- [ ] `--feature` narrows the QA gate, or is refused when QA is in the run (L7).
+- [x] Low items (scan of 2026-12-10), all done:
+  - L1: import-linter layers are optional; the Coder is told the three core packages must exist from its first change (the forbidden contracts name them).
+  - L2: lint runs mypy strict on `tests/` too (`explicit_package_bases`, fixtures excluded).
+  - L3: the Stop hook lets an agent finish after 3 blocked stops in a row (counted per session), and doesn't hold QA.
+  - L4: failing unit tests in the QA gate always mean rework; a BDD failure with no failing scenario is QA's.
+  - L5: the full-scope mutation gate passes when there's nothing to mutate (mutmut copied the package but made no mutants; it exits 1 then).
+  - L6: an agent's pytest takes paths only under `policy.TEST_RUN_DIRS`.
+  - L7: `--feature` narrows the QA gate: only those features' scenarios count (other features' test failures, step-not-found included, are left out); features must be under `specs/features/`.
+  - L8: the Cleaner gate's crap and coverage checks share one coverage run (3 test runs down to 2).
+  - L9: symbolic links an agent creates are reverted and fail the attempt.
+  - L10: cost caps per agent (`--max-budget-usd`) and per run (`--max-cost-usd`, `over_budget`).
+  - L11: agent inputs and gate summaries carry no timings (`CommandRun.outcome()`).
+  - L12: decided English only (2026-12-10): a `# language:` header other than `en` is refused at run start.
 - [x] M1: every pre-run and gate is checked like an agent's work (gates run agent-written tests): changed files reverted, read-only files restored, a failing `workspace` check added to the gate (QA's to fix in the QA gate); git internals or a pre-existing ignored file changed stops the run. Read-only files are compared with their state at run start.
 - [x] M5: the QA gate re-runs the acceptance tests with the product hidden (a stub `coder_frog` that fails to import, first on pytest's `pythonpath` and on `PYTHONPATH` for subprocesses); a scenario that still passes is one of QA's own problems (`passes with the product hidden`).
 - [ ] Commit without repository hooks (`core.hooksPath`): not done. Git internals are now checked after every agent and gate, so a planted hook stops the run before any commit. Revisit if hooks outside the run become a concern.

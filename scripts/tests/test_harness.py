@@ -719,3 +719,88 @@ def test_command_line() -> None:
     assert opts.mutation_scope == "changed"
     with pytest.raises(SystemExit):
         harness.parse_args(["--stage", "deploy"])
+
+
+def test_feature_files_must_be_in_english(project: Path, run_harness: Any) -> None:
+    spec = project / "specs/features/classify.feature"
+    spec.write_text("# language: fr\n" + spec.read_text("utf-8"), encoding="utf-8")
+    workspace.git(project, "commit", "-qam", "french")
+    code, lines = run_harness(project, {"coder": [agent()]})
+    assert code == 2
+    assert any("must be in English" in line and "(fr)" in line for line in lines)
+
+
+def test_an_english_language_header_is_fine(project: Path) -> None:
+    spec = project / "specs/features/classify.feature"
+    spec.write_text("# language: en\n" + spec.read_text("utf-8"), encoding="utf-8")
+    assert harness.non_english_features(ProjectLayout(root=project)) == []
+
+
+def test_a_feature_outside_the_specs_folder_is_refused(project: Path, run_harness: Any) -> None:
+    (project / "loose.feature").write_text("Feature: Loose\n", encoding="utf-8")
+    workspace.git(project, "add", "-A")
+    workspace.git(project, "commit", "-qm", "loose")
+    code, lines = run_harness(project, {"coder": [agent()]}, features=("loose.feature",))
+    assert code == 2
+    assert any("not under specs/features/" in line for line in lines)
+
+
+def test_the_run_stops_at_its_cost_limit(project: Path, run_harness: Any) -> None:
+    runs = {"coder": [agent(), agent()]}  # each costs 0.01
+    code, _ = run_harness(project, runs, max_cost_usd=0.01)
+    assert code == 1
+    found = events(project)
+    assert any(e["type"] == "BudgetReached" for e in found)
+    failed = next(e for e in found if e["type"] == "RunFailed")
+    assert failed["reason"] == "over_budget"
+    assert [e["type"] for e in found].count("AgentStarted") == 1
+
+
+def test_symlinks_an_agent_creates_are_reverted(
+    project: Path, run_harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    try:
+        (project / "probe-link").symlink_to(project / "CLAUDE.md")
+    except OSError:
+        pytest.skip("this system doesn't allow creating symbolic links")
+    (project / "probe-link").unlink()
+    link = project / "tests" / "unit" / "rules.md"
+    real_run = harness.agent_runner.run_agent
+
+    def run_and_link(*args: Any, **kwargs: Any) -> Any:
+        result = real_run(*args, **kwargs)
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(project / "CLAUDE.md")
+        return result
+
+    monkeypatch.setattr(harness.agent_runner, "run_agent", run_and_link)
+    run_harness(project, {"coder": [agent(("tests/unit/test_core.py", UNIT_TEST))]})
+    assert not link.is_symlink()
+    reverted = next(e for e in events(project) if e["type"] == "SymlinksReverted")
+    assert reverted["files"] == ["tests/unit/rules.md"]
+
+
+def test_files_that_are_symlinks_are_reverted_wherever_links_work(
+    project: Path, run_harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The same check where the system can't create links (Windows without
+    # developer mode): the agent's file is reported as a link.
+    real_is_symlink = Path.is_symlink
+
+    def is_symlink(self: Path) -> bool:
+        return self.name == "rules.md" or real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    runs = {
+        "coder": [
+            agent(("tests/unit/test_core.py", UNIT_TEST), ("tests/unit/rules.md", "x\n")),
+            agent(),
+        ]
+    }
+    code, lines = run_harness(project, runs)
+
+    assert code == 0, "\n".join(lines)  # the second attempt passes
+    assert not (project / "tests" / "unit" / "rules.md").exists()
+    reverted = next(e for e in events(project) if e["type"] == "SymlinksReverted")
+    assert reverted["files"] == ["tests/unit/rules.md"]
+    assert [e["type"] for e in events(project)].count("AgentStarted") == 2

@@ -225,7 +225,7 @@ def test_command_output_isnt_copied_into_the_input() -> None:
     run = CommandRun(["pytest"], ".", 1, False, 1.5, "a huge log\n" * 1000)
     result = gates.CheckResult("unit", False, "unit: 1 failed -> FAIL", {}, [{"test": "t"}], [run])
     recorded = ai.check_dict(result)
-    assert recorded["commands"] == ["$ pytest -> exit 1 in 1.5s"]
+    assert recorded["commands"] == ["$ pytest -> exit 1"]  # no timings: same results, same input
     assert "a huge log" not in json.dumps(recorded)
 
 

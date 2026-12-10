@@ -252,3 +252,22 @@ def test_out_of_order_results_are_rejected() -> None:
     state = p.start(("coder",), LIMITS)
     with pytest.raises(ValueError, match="doesn't follow"):
         p.next_step(state, p.CommitDone())
+
+
+def test_failing_unit_tests_in_the_qa_gate_are_always_rework() -> None:
+    # QA can't change the code or the unit tests, whatever else failed
+    assert not p.qa_owns(fail("unit", "bdd", bdd_unbound=1))
+    assert not p.qa_owns(fail("unit", "lint"))
+
+
+def test_a_bdd_failure_no_scenario_accounts_for_is_qas() -> None:
+    assert p.qa_owns(fail("bdd"))  # e.g. pytest's exit code only
+    assert not p.qa_owns(fail("bdd", bdd_failing=2))
+
+
+def test_reaching_the_runs_cost_limit_stops_it() -> None:
+    done = p.AgentDone("finished", tool_calls=4, over_budget=True)
+    steps = play([p.PreRunDone(fail("unit")), done], stages=("coder",))
+    assert steps[-1] == p.Fail(
+        "over_budget", "coder", "coder: the run's agent cost limit is reached"
+    )

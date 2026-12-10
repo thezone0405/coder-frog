@@ -118,6 +118,9 @@ class Command:
     # True: at least one argument must follow (e.g. mutant names, so an agent
     # can't start a full mutation run, which only the harness runs).
     requires_args: bool = False
+    # Non-empty: every extra argument that isn't a flag is a path or node id under one
+    # of these folders (so pytest can't be pointed at scripts/tests or the fixtures).
+    path_prefixes: tuple[str, ...] = ()
 
     @property
     def usage(self) -> str:
@@ -145,10 +148,15 @@ def _gate(
     return Command(text, takes_args or requires_args, purpose, requires_args)
 
 
+# Test folders an agent's pytest may be pointed at (any role may run any of them).
+TEST_RUN_DIRS = ("tests/unit", "tests/contract", "tests/replay", "tests/acceptance", "tests/e2e")
 _PYTEST = Command(
     f"{VENV_PYTHON} -m pytest",
     takes_args=True,
-    purpose="run pytest (all tests, or the given test files / node ids)",
+    purpose="run pytest (all tests, or test files / node ids under "
+    + ", ".join(TEST_RUN_DIRS)
+    + ")",
+    path_prefixes=TEST_RUN_DIRS,
 )
 _UNIT = _gate("unit", "the unit-test check every gate includes")
 
@@ -363,12 +371,16 @@ _SAFE_ARG = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./:\[\]=,ǁ-]*$")
 _SAFE_FLAGS = frozenset({"-q", "-qq", "-v", "-vv", "-x", "-ra", "--lf", "--ff", "--no-header"})
 
 
-def _safe_extra_args(args: tuple[str, ...]) -> bool:
+def _safe_extra_args(args: tuple[str, ...], path_prefixes: tuple[str, ...] = ()) -> bool:
     for arg in args:
         if arg in _SAFE_FLAGS:
             continue
         if not _SAFE_ARG.match(arg) or ".." in arg or ".frog-dev" in arg.lower():
             return False
+        if path_prefixes:
+            path = arg.split("::", 1)[0].removeprefix("./")
+            if not any(path == p or path.startswith(p + "/") for p in path_prefixes):
+                return False
     return True
 
 
@@ -387,7 +399,7 @@ def allowed_command(role: Role, command: str) -> Command | None:
         if (
             cmd.takes_args
             and tokens[: len(prefix)] == prefix
-            and _safe_extra_args(tokens[len(prefix) :])
+            and _safe_extra_args(tokens[len(prefix) :], cmd.path_prefixes)
         ):
             return cmd
     return None

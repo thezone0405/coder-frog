@@ -98,6 +98,15 @@ class CommandRun:
     def ok(self) -> bool:
         return self.exit_code == 0
 
+    def outcome(self) -> str:
+        """How it ended, without timings: what agent inputs and gate summaries record,
+        so the same results give the same text (status() adds the duration)."""
+        if self.error:
+            return f"could not start: {self.error}"
+        if self.timed_out:
+            return "TIMED OUT"
+        return f"exit {self.exit_code}"
+
     def status(self) -> str:
         if self.error:
             return f"could not start: {self.error}"

@@ -78,7 +78,12 @@ def venv_python() -> str:
 
 
 def build_argv(
-    claude: Sequence[str], role: policy.Role, *, model: str, max_turns: int
+    claude: Sequence[str],
+    role: policy.Role,
+    *,
+    model: str,
+    max_turns: int,
+    max_budget_usd: float | None = None,
 ) -> list[str]:
     return [
         *claude,
@@ -97,6 +102,8 @@ def build_argv(
         *policy.allowed_tool_rules(role),
         "--max-turns",
         str(max_turns),
+        "--max-budget-usd",
+        f"{max_budget_usd if max_budget_usd is not None else cfg.AGENT_BUDGET_USD[role.name]:g}",
         "--strict-mcp-config",
         "--no-session-persistence",
         "--output-format",

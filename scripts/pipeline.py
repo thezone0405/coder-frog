@@ -80,7 +80,7 @@ class Done:
 @dataclass(frozen=True)
 class Fail:
     # "stage_limit" | "rework_limit" | "rework_unavailable" | "unrecoverable_tampering"
-    # | "commit_failed" | "agent_unavailable" | "error" | "interrupted"
+    # | "commit_failed" | "agent_unavailable" | "over_budget" | "error" | "interrupted"
     reason: str
     stage: str | None
     detail: str
@@ -130,6 +130,8 @@ class AgentDone:
     outcome: str
     tool_calls: int | None = None  # None: not known
     detail: str = ""
+    # The run's agents together have cost as much as the run may spend: it stops.
+    over_budget: bool = False
 
 
 def agent_unavailable(done: AgentDone) -> bool:
@@ -198,13 +200,17 @@ def start(stages: tuple[str, ...], limits: Limits) -> State:
 
 def qa_owns(gate: GateFacts) -> bool:
     """A failed QA gate that QA itself must fix: its own lint, unbound scenarios,
-    or errors outside any scenario. Bound scenarios that fail, or failing unit
-    tests, are the product's behaviour: that's rework for the Coder."""
+    errors outside any scenario, or a BDD failure no scenario accounts for. Bound
+    scenarios that fail are the product's behaviour, and QA can't touch the code or
+    the unit tests: failing unit tests always mean rework for the Coder."""
+    if "unit" in gate.failed_checks:
+        return False
     return (
         "lint" in gate.failed_checks
         or "workspace" in gate.failed_checks  # tests wrote into the repo while the gate ran
         or gate.bdd_unbound > 0
         or gate.bdd_other > 0
+        or ("bdd" in gate.failed_checks and gate.bdd_failing == 0)  # e.g. exit code only
     )
 
 
@@ -242,6 +248,15 @@ def next_step(state: State, result: Result) -> State:
             return replace(state, attempt=1, step=RunAgent(state.stage, 1, state.rework_cycle))
         case Skip(), SkipDone():
             return _next_stage(state)
+        case RunAgent(), AgentDone(over_budget=True):
+            return replace(
+                state,
+                step=Fail(
+                    "over_budget",
+                    state.stage,
+                    f"{state.stage}: the run's agent cost limit is reached",
+                ),
+            )
         case RunAgent(), AgentDone() as done if agent_unavailable(done):
             return replace(
                 state,

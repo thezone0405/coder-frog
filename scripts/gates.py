@@ -52,6 +52,9 @@ STAGE_CHECKS: dict[str, tuple[str, ...]] = {
     "qa": ("lint", "bdd", "unit"),
 }
 
+# What mutmut 3 prints (and exits 1 with) when it found nothing to mutate.
+NO_MUTANTS_MESSAGE = "could not find any test case for any mutant"
+
 # mutmut statuses (mutmut/stats.py) grouped by what they mean for the gate.
 MUTMUT_STATUSES = mutation_report.STATUSES
 
@@ -125,6 +128,9 @@ class Options:
     mutation_scope: str = "full"  # "full" | "changed" (D7)
     base: str | None = None  # commit the run started from; needed for "changed"
     mutant_names: tuple[str, ...] = ()  # targeted run; overrides the scope
+    # Feature files the run is about (repo-relative); None: all. The BDD check counts
+    # only their scenarios, so a run on one feature isn't failed by the others.
+    features: tuple[str, ...] | None = None
 
 
 @dataclass
@@ -134,6 +140,11 @@ class Context:
     options: Options = field(default_factory=Options)
     on_line: LineSink | None = None  # live command output (display only)
     on_event: LineSink | None = None  # "$ command" / "-> exit 0" lines (display only)
+    # One coverage run per gate, shared by the crap and coverage checks: nothing changes
+    # the code between them (checks run one after another, no agent in between).
+    coverage_run: tuple[CommandRun, dict[str, Any] | None] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def report(self, name: str) -> Path:
         """A fresh report path: the old file is deleted so it can't be read by mistake."""
@@ -165,7 +176,7 @@ def _broken_tool(name: str, run: CommandRun, tool: str) -> CheckResult | None:
         return CheckResult(
             name,
             False,
-            f"{name}: {tool} {run.status()} -> FAIL",
+            f"{name}: {tool} {run.outcome()} -> FAIL",
             {"tool_failed": tool},
             [{"tool": tool, "message": clip(run.error or run.output)}],
             [run],
@@ -257,7 +268,7 @@ def check_unit(ctx: Context) -> CheckResult:
         return CheckResult(
             "unit",
             False,
-            f"unit: pytest wrote no report ({run.status()}) -> FAIL",
+            f"unit: pytest wrote no report ({run.outcome()}) -> FAIL",
             {"exit_code": run.exit_code},
             [{"tool": "pytest", "message": clip(run.output)}],
             [run],
@@ -434,7 +445,7 @@ def check_lint(ctx: Context) -> CheckResult:
         ruff_issues = parse_ruff(ruff_report.read_text("utf-8"), layout.root)
         findings += ruff_issues
     else:
-        problems.append(f"ruff {ruff_run.status()}")
+        problems.append(f"ruff {ruff_run.outcome()}")
 
     # `ruff format --check` has no --output-file; its JSON goes to stdout.
     format_run = ctx.run(
@@ -459,13 +470,15 @@ def check_lint(ctx: Context) -> CheckResult:
     try:
         unformatted = parse_ruff(format_run.output, layout.root, "ruff format")
     except json.JSONDecodeError:
-        problems.append(f"ruff format {format_run.status()}")
+        problems.append(f"ruff format {format_run.outcome()}")
         findings.append({"tool": "ruff format", "message": clip(format_run.output)})
     else:
         findings += unformatted
 
     mypy_run = ctx.run(
-        [sys.executable, "-m", "mypy", "--no-incremental", "--output", "json"], "lint"
+        # The tests too (strict, as the code they test); fixtures are excluded in pyproject.toml.
+        [sys.executable, "-m", "mypy", "--no-incremental", "--output", "json", *targets],
+        "lint",
     )
     runs.append(mypy_run)
     ctx.report("mypy.jsonl").write_text(mypy_run.output, encoding="utf-8")
@@ -477,7 +490,7 @@ def check_lint(ctx: Context) -> CheckResult:
         if mypy_run.exit_code == 1 and not mypy_errors:
             mypy_problem = "mypy failed without reporting errors"
     else:
-        mypy_problem = f"mypy {mypy_run.status()}"
+        mypy_problem = f"mypy {mypy_run.outcome()}"
     if mypy_problem:
         problems.append(mypy_problem)
         findings.append({"tool": "mypy", "message": clip(mypy_run.output)})
@@ -492,7 +505,7 @@ def check_lint(ctx: Context) -> CheckResult:
     contracts = parse_import_linter(il_run.output)
     kept = broken = 0
     if contracts is None:
-        problems.append(f"import-linter {il_run.status()}")
+        problems.append(f"import-linter {il_run.outcome()}")
         findings.append({"tool": "import-linter", "message": clip(il_run.output)})
     else:
         kept, broken, names = contracts
@@ -553,7 +566,7 @@ def check_crap(ctx: Context) -> CheckResult:
 
     coverage: dict[str, Any] | None = None
     if layout.existing_unit_test_dirs():
-        cov_run, coverage = _run_coverage(ctx, "crap", "crap-coverage.json")
+        cov_run, coverage = _run_coverage(ctx, "crap")
         runs.append(cov_run)
         if broken := _broken_tool("crap", cov_run, "pytest --cov"):
             return broken
@@ -568,7 +581,7 @@ def check_crap(ctx: Context) -> CheckResult:
         return CheckResult(
             "crap",
             False,
-            f"crap: radon output isn't JSON ({radon_run.status()}) -> FAIL",
+            f"crap: radon output isn't JSON ({radon_run.outcome()}) -> FAIL",
             {"tool_failed": "radon"},
             [{"tool": "radon", "message": clip(radon_run.output)}],
             runs,
@@ -639,11 +652,12 @@ def _display_path(path: Path, root: Path) -> str:
         return path.as_posix()
 
 
-def _run_coverage(
-    ctx: Context, check: str, report_name: str
-) -> tuple[CommandRun, dict[str, Any] | None]:
-    """pytest with line + branch coverage over the unit-test folders; the JSON report or None."""
-    report = ctx.report(report_name)
+def _run_coverage(ctx: Context, check: str) -> tuple[CommandRun, dict[str, Any] | None]:
+    """pytest with line + branch coverage over the unit-test folders; the JSON report or
+    None. Run once per context: the crap and coverage checks share it."""
+    if ctx.coverage_run is not None:
+        return ctx.coverage_run
+    report = ctx.report("coverage.json")
     run = ctx.run(
         [
             *_pytest(ctx.layout),
@@ -656,6 +670,7 @@ def _run_coverage(
         check,
     )
     data = json.loads(report.read_text("utf-8")) if report.is_file() else None
+    ctx.coverage_run = (run, data)
     return run, data
 
 
@@ -681,14 +696,14 @@ def check_coverage(ctx: Context) -> CheckResult:
             f"(none of {', '.join(layout.unit_test_dirs)} exist yet) -> FAIL",
             {"coverage_min": minimum, "coverage_data": False},
         )
-    run, data = _run_coverage(ctx, "coverage", "coverage.json")
+    run, data = _run_coverage(ctx, "coverage")
     if broken := _broken_tool("coverage", run, "pytest --cov"):
         return broken
     if data is None:
         return CheckResult(
             "coverage",
             False,
-            f"coverage: pytest --cov wrote no report ({run.status()}) -> FAIL",
+            f"coverage: pytest --cov wrote no report ({run.outcome()}) -> FAIL",
             {"coverage_min": minimum, "coverage_data": False},
             [{"tool": "pytest --cov", "message": clip(run.output)}],
             [run],
@@ -939,19 +954,29 @@ def check_mutation(ctx: Context) -> CheckResult:
     findings = mutation_report.findings(full)
 
     total = len(in_scope)
+    # No mutants at all over the whole package passes, as with `changed` scope, if
+    # mutmut did look at the code (it copies the package into mutants/): code with
+    # nothing to mutate isn't the Hardener's to fix. A targeted run must match.
+    # mutmut then exits 1, saying no test covers any mutant (there are none).
+    nothing_to_mutate = (
+        total == 0
+        and not ctx.options.mutant_names
+        and (mutants_dir / layout.package_dir).is_dir()
+        and (mutmut_run.exit_code == 0 or NO_MUTANTS_MESSAGE in mutmut_run.output)
+    )
     ok = (
-        mutmut_run.exit_code == 0
+        (mutmut_run.exit_code == 0 or nothing_to_mutate)
         and results_run.exit_code == 0
-        and total >= 1
+        and (total >= 1 or nothing_to_mutate)
         and len(survivors) <= cfg.MUTATION_SURVIVORS_MAX
         and not unresolved
     )
     notes = []
-    if mutmut_run.exit_code != 0:
+    if mutmut_run.exit_code != 0 and not nothing_to_mutate:
         notes.append(f"mutmut run exit {mutmut_run.exit_code}")
         findings.append({"tool": "mutmut", "message": clip(mutmut_run.output, 4000)})
     if total == 0:
-        notes.append("no mutants in scope")
+        notes.append("nothing to mutate" if nothing_to_mutate else "no mutants in scope")
     note = f" ({'; '.join(notes)})" if notes else ""
     return CheckResult(
         "mutation",
@@ -971,6 +996,7 @@ def check_mutation(ctx: Context) -> CheckResult:
             "by_status": summary["byStatus"],
             "mutation_score": summary["mutationScorePercent"],
             "functions_with_open_mutants": summary["functionsWithOpenMutants"],
+            "nothing_to_mutate": nothing_to_mutate,
             "report": _display_path(report_path, layout.root),
         },
         findings,
@@ -991,6 +1017,11 @@ def check_bdd(ctx: Context) -> CheckResult:
     layout = ctx.layout
     features_root = layout.path(layout.features_dir)
     features = sorted(features_root.rglob("*.feature")) if features_root.is_dir() else []
+    selected = _selected_features(ctx, features)
+    ignored = frozenset(
+        p.relative_to(features_root).as_posix() for p in features if p not in selected
+    )
+    features = selected
     if not features:
         return CheckResult(
             "bdd",
@@ -1053,7 +1084,7 @@ def check_bdd(ctx: Context) -> CheckResult:
         return CheckResult(
             "bdd",
             False,
-            f"bdd: pytest wrote no report ({run.status()}) -> FAIL",
+            f"bdd: pytest wrote no report ({run.outcome()}) -> FAIL",
             {"exit_code": run.exit_code},
             [{"tool": "pytest", "message": clip(paths.clean(run.output), 4000)}],
             [run],
@@ -1065,6 +1096,7 @@ def check_bdd(ctx: Context) -> CheckResult:
         features_dir=layout.features_dir,
         paths=paths,
         exit_code=run.exit_code,
+        ignored_features=ignored,
     )
     runs = [run]
     if full["summary"]["passed"]:
@@ -1073,8 +1105,11 @@ def check_bdd(ctx: Context) -> CheckResult:
         full = bdd_report.mark_passing_without_product(full, hidden_passed)
     report_path.write_text(json.dumps(full, indent=2, sort_keys=True), encoding="utf-8")
     summary = full["summary"]
+    # Narrowed to some features, pytest exits 1 for the others' failing tests; the
+    # counts below then say whether any failure is in the run's own features.
+    exit_ok = run.exit_code == 0 or (bool(ignored) and run.exit_code == 1)
     ok = (
-        run.exit_code == 0
+        exit_ok
         and summary["passed"] >= 1
         and summary["failing"] == 0
         and summary["unbound"] == 0
@@ -1083,6 +1118,8 @@ def check_bdd(ctx: Context) -> CheckResult:
         and summary["junitErrors"] == 0
     )
     other = f", {summary['otherProblems']} other problems" if summary["otherProblems"] else ""
+    if ignored:
+        other += f" (only {len(features)} of {len(features) + len(ignored)} feature files)"
     return CheckResult(
         "bdd",
         ok,
@@ -1098,12 +1135,26 @@ def check_bdd(ctx: Context) -> CheckResult:
             "junit_failures": summary["junitFailures"],
             "junit_errors": summary["junitErrors"],
             "passes_without_product": summary.get("passesWithoutProduct", 0),
+            "features_not_checked": sorted(ignored),
             "exit_code": run.exit_code,
             "report": _display_path(report_path, layout.root),
         },
         bdd_report.findings(full),
         runs,
     )
+
+
+def _selected_features(ctx: Context, features: list[Path]) -> list[Path]:
+    """The run's feature files among `features` (all of them when it names none)."""
+    if ctx.options.features is None:
+        return features
+    known = {p.resolve(): p for p in features}
+    wanted = {ctx.layout.path(f).resolve(): f for f in ctx.options.features}
+    if outside := sorted(f for r, f in wanted.items() if r not in known):
+        raise UsageError(
+            f"feature file(s) not under {ctx.layout.features_dir}: {', '.join(outside)}"
+        )
+    return [p for p in features if p.resolve() in wanted]
 
 
 def _run_bdd_without_product(

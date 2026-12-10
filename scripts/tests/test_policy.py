@@ -120,6 +120,8 @@ class TestAllowedCommand:
             (HARDENER, f"{VENV_PYTHON} scripts/gates.py mutation coder_frog.x.y__mutmut_3"),
             (HARDENER, f"{VENV_PYTHON} scripts/gates.py mutation coder_frog.m.xǁKǁrun__mutmut_2"),
             (QA, f"{VENV_PYTHON} scripts/gates.py bdd"),
+            (QA, f"{VENV_PYTHON} -m pytest tests/acceptance tests/unit/test_x.py"),
+            (CODER, f"{VENV_PYTHON} -m pytest tests/contract/"),
         ],
     )
     def test_allowed(self, role: policy.Role, command: str) -> None:
@@ -152,6 +154,12 @@ class TestAllowedCommand:
             (HARDENER, f"{VENV_PYTHON} -m ruff format src/coder_frog tests/unit"),
             (CLEANER, f"{VENV_PYTHON} scripts/gates.py coverage extra"),
             (CODER, f"{VENV_PYTHON} -m pytest tests/unit/.frog-dev/runs/1/run.log"),
+            # pytest only on the test folders: not the harness's tests, fixtures or code
+            (CODER, f"{VENV_PYTHON} -m pytest scripts/tests"),
+            (CODER, f"{VENV_PYTHON} -m pytest tests"),
+            (CODER, f"{VENV_PYTHON} -m pytest tests/fixtures/python_sample"),
+            (CODER, f"{VENV_PYTHON} -m pytest tests/unitx/test_a.py"),
+            (QA, f"{VENV_PYTHON} -m pytest src/coder_frog"),
             # Full mutation runs belong to the harness: names are required
             (HARDENER, f"{VENV_PYTHON} scripts/gates.py mutation"),
             (HARDENER, f"{VENV_PYTHON} scripts/gates.py hardener"),

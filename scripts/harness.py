@@ -23,6 +23,7 @@ import argparse
 import dataclasses
 import datetime as dt
 import json
+import re
 import sys
 import traceback
 from collections.abc import Callable, Iterable, Sequence
@@ -58,6 +59,7 @@ class RunOptions:
     limits: pipeline.Limits = field(
         default_factory=lambda: pipeline.Limits(cfg.ITERATION_LIMITS, cfg.QA_REWORK_CYCLES)
     )
+    max_cost_usd: float = cfg.RUN_BUDGET_USD  # all agents together; reaching it stops the run
 
 
 # --- Recording -------------------------------------------------------------------
@@ -191,10 +193,18 @@ def check_preconditions(opts: RunOptions) -> list[str]:
         missing = [f for f in opts.features if not opts.layout.path(f).is_file()]
         if missing:
             raise RefusedError(f"feature file(s) not found: {', '.join(missing)}")
+        outside = [f for f in opts.features if not f.startswith(specs)]
+        if outside:
+            raise RefusedError(f"feature file(s) not under {specs}: {', '.join(outside)}")
     elif not agent_input.load_features(opts.layout):
         raise RefusedError(
             f"no .feature files in {opts.layout.features_dir}: write a spec first, "
             "the agents build what the features specify"
+        )
+    if foreign := non_english_features(opts.layout):
+        raise RefusedError(
+            "feature files must be in English (no `# language:` header other than en): "
+            + ", ".join(foreign)
         )
     if opts.claude is None and agent_runner.find_claude() is None:
         raise RefusedError("Claude Code (`claude`) isn't on PATH")
@@ -203,6 +213,25 @@ def check_preconditions(opts: RunOptions) -> list[str]:
         if problem := gates.mutation_environment_problem(ctx):
             raise RefusedError(f"the Hardener stage can't run mutation tests: {problem}")
     return [p for p in dirty if p.startswith(specs)]
+
+
+_LANGUAGE = re.compile(r"^\s*#\s*language\s*:\s*(\S+)\s*$")
+
+
+def non_english_features(layout: ProjectLayout) -> list[str]:
+    """Feature files whose `# language:` header names anything but English, as
+    `path (language)`. Specs are written in English only: the harness's own scenario
+    parsing knows only the English keywords."""
+    found: list[str] = []
+    for spec in agent_input.load_features(layout):
+        for line in spec.text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                break  # the header ends at the first line that isn't a comment
+            match = _LANGUAGE.match(line)
+            if match and match.group(1) != "en":
+                found.append(f"{spec.path} ({match.group(1)})")
+    return found
 
 
 # --- The run -------------------------------------------------------------------------
@@ -445,7 +474,11 @@ class Harness:
         ctx = gates.Context(
             layout=self.opts.layout,
             report_dir=report_dir,
-            options=gates.Options(mutation_scope=self.opts.mutation_scope, base=self.base),
+            options=gates.Options(
+                mutation_scope=self.opts.mutation_scope,
+                base=self.base,
+                features=self.opts.features,
+            ),
             on_line=None if self.opts.quiet else (lambda line: self.printer(f"      {line}")),
             on_event=lambda line: self.r.show(f"    {line}"),
         )
@@ -635,6 +668,7 @@ class Harness:
         )
         self.cost_usd += run.cost_usd or 0.0
         tool_calls = sum(run.tool_calls.values())
+        over_budget = self.cost_usd >= self.opts.max_cost_usd
         self.r.event(
             "AgentFinished",
             f"{stage}: agent {run.status()}"
@@ -648,7 +682,17 @@ class Harness:
             claimed_edits=run.claimed_edits,
             tool_calls=tool_calls,
         )
-        return pipeline.AgentDone(run.outcome, tool_calls=tool_calls, detail=run.status())
+        if over_budget:
+            self.r.event(
+                "BudgetReached",
+                f"agent cost ${self.cost_usd:.2f} has reached the run's limit "
+                f"(${self.opts.max_cost_usd:.2f}, --max-cost-usd)",
+                cost_usd=round(self.cost_usd, 4),
+                max_cost_usd=self.opts.max_cost_usd,
+            )
+        return pipeline.AgentDone(
+            run.outcome, tool_calls=tool_calls, detail=run.status(), over_budget=over_budget
+        )
 
     def _check_workspace(self, stage: str) -> pipeline.Result:
         assert self.read_only is not None
@@ -706,6 +750,18 @@ class Harness:
             )
             problems.append("out-of-scope changes")
         kept = [p for p in changes.files if p not in out_of_scope and p not in tampered]
+        # A symlink can point anywhere, including at protected files: never kept.
+        links = [p for p in kept if (self.root / p).is_symlink()]
+        if links:
+            workspace.restore(self.root, links, self.attempt_snapshot)
+            self.r.event(
+                "SymlinksReverted",
+                f"{stage}: created symbolic link(s), reverted: {', '.join(links)}",
+                stage=stage,
+                files=links,
+            )
+            problems.append("symbolic links")
+            kept = [p for p in kept if p not in links]
         transcript = self.agent_dir / "transcript.jsonl" if self.agent_dir else None
         reads = (
             agent_runner.run_record_reads(transcript, self.root)
@@ -890,6 +946,12 @@ def parse_args(argv: Sequence[str] | None = None) -> RunOptions:
     parser.add_argument(
         "--quiet", action="store_true", help="don't stream command output (logs stay complete)"
     )
+    parser.add_argument(
+        "--max-cost-usd",
+        type=float,
+        default=cfg.RUN_BUDGET_USD,
+        help=f"stop the run once its agents have cost this much (default {cfg.RUN_BUDGET_USD:g})",
+    )
     args = parser.parse_args(argv)
     stages = tuple(s.strip() for s in args.stage.split(",")) if args.stage else pipeline.STAGES
     unknown = [s for s in stages if s not in pipeline.STAGES]
@@ -902,6 +964,7 @@ def parse_args(argv: Sequence[str] | None = None) -> RunOptions:
         commit=not args.no_commit,
         mutation_scope=args.mutation_scope,
         quiet=args.quiet,
+        max_cost_usd=args.max_cost_usd,
     )
 
 

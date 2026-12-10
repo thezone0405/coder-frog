@@ -181,7 +181,7 @@ def check_dict(result: gates.CheckResult) -> dict[str, Any]:
         "summary": result.summary,
         "figures": result.figures,
         "findings": result.findings,
-        "commands": [f"$ {c.display} -> {c.status()}" for c in result.commands],
+        "commands": [f"$ {c.display} -> {c.outcome()}" for c in result.commands],
     }
 
 
