@@ -67,7 +67,7 @@ Examples:
 
 | Stage | Checks | Passes when |
 |---|---|---|
-| Coder | lint, unit | ruff check, ruff format, mypy strict and import-linter are clean, with no suppression comments; all unit tests pass (at least one runs, none skipped or xfailed) |
+| Coder | lint, unit | ruff check, ruff format, mypy strict and import-linter are clean, with no suppression comments, pytest hooks or core-rule breaches (`scripts/code_rules.py`); all unit tests pass (at least one runs, none skipped or xfailed) |
 | Cleaner | lint, crap, coverage, unit | as above, plus every function's CRAP ≤ 7 and 100% line and branch coverage |
 | Hardener | lint, mutation, unit | as above, plus no surviving or unresolved mutant |
 | QA | lint, bdd, unit | as above, plus every scenario in `specs/features/` bound to a pytest-bdd test and passing, and the tests in `tests/e2e/` passing |
@@ -174,6 +174,7 @@ The harness has no config file of its own: its settings are Python constants, so
 
 | File | What it holds |
 |---|---|
+| `scripts/code_rules.py` | The static rules the lint check adds: no pytest hooks or plugins in agent code, and the core's import allowlist and forbidden calls (`CORE_IMPORTS_ALLOWED`, `CORE_CALLS_FORBIDDEN`). |
 | `scripts/policy.py` | Each role's write scope and allowed commands, the protected paths, the run records no agent may read (`RUN_RECORDS`), and the tool caches the post-run check tolerates. |
 | `.claude/harness.settings.json` | Settings loaded only by harness agents (`--settings`): the deny rules (`Edit(…)` for protected paths, `Read(…)` for run records; generated from `policy.py`, a test keeps them equal), the guard hook (PreToolUse), the Stop hook, `autoMemoryEnabled: false` and `claudeMdExcludes` (with `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` in the agent's environment, Claude Code loads no CLAUDE.md itself: the root one reaches the agent only through the harness's input, and `scripts/CLAUDE.md` never does). Interactive Claude Code sessions don't load it. |
 | `.claude/hooks/guard_paths.py`, `stop_gate.py` | The two hooks. Both block when in doubt. |

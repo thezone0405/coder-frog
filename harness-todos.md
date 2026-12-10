@@ -111,9 +111,13 @@ Batch 1, done (branch `fix/harness-gate-bypasses`):
 - [x] A failed commit (stage or spec) fails the run (`commit_failed`) instead of carrying on to "RUN DONE".
 - [x] The QA gate also runs `tests/e2e/`; a failure there is one of QA's own problems.
 
+Batch 2, done (scan of 2026-12-10, H1 and H2):
+- [x] H1: pytest hooks and plugins in agent code fail lint (`code_rules.find_test_hooks`: `pytest_*` functions, `hookimpl`, `pytest_plugins`, `pluginmanager`, `_pytest`/`pluggy`/`mutmut` imports, `exec`/`eval`, `MUTANT_UNDER_TEST`). Fixtures stay allowed.
+- [x] H2: the core's purity is checked (`code_rules.find_core_violations`): imports from an allowlist only (pure standard library, pydantic, the package), no `datetime.now()`/`date.today()`, `open`, `print`, `exec`/`eval`/`__import__`. import-linter's contracts also forbid `os`, `pathlib`, `shutil`, `glob`, `tempfile`, `io`, `importlib`, `click`, `rich` and `shellingham` in the core. Shown in a scratch project: `datetime.now()`, `os.environ` and `importlib.import_module("subprocess")` in the domain passed import-linter before.
+
 Still open:
 - [ ] Batch 2: agent infrastructure failures (could not start, crashed with no turns) end the run (`Fail("error")`) instead of using up attempts and full gate runs; unhandled exceptions record `RunFailed` and the summary; report-parsing errors become failed checks; `--feature` narrows the QA gate or is refused with QA.
-- [ ] Batch 3: check protected files, read-only files and git internals after every gate too (gates run agent-written tests), compared with the run's base, not the last snapshot; decide on committing without repository hooks. Reject pytest hook implementations and `MUTANT_UNDER_TEST` in agent-writable files: a `conftest.py` hook can turn failures into passes (shown in a scratch project).
+- [ ] Batch 3: check protected files, read-only files and git internals after every gate too (gates run agent-written tests), compared with the run's base, not the last snapshot; decide on committing without repository hooks. (Rejecting pytest hooks: done, H1 above.)
 - [ ] Agent-written code runs unsandboxed (tests can read run records, write outside the repo, use the network). Needs a sandbox; moving run records outside the workspace is a partial step.
 
 ## F. Inputs and setup

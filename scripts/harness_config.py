@@ -115,6 +115,8 @@ class ProjectLayout:
     features_dir: str = "specs/features"
     config_file: str = "pyproject.toml"  # passed explicitly to pytest and ruff
     lint_exclude: tuple[str, ...] = ("tests/fixtures",)  # as ruff's extend-exclude
+    # The core's subpackages (CLAUDE.md §4.3): pure, sync, I/O only through ports.
+    core_packages: tuple[str, ...] = ("domain", "application", "ports")
 
     @property
     def package_dir(self) -> str:

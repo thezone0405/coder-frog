@@ -117,13 +117,20 @@ forbidden_modules = ["asyncio", "threading", "concurrent", "multiprocessing"]
 name = "Nondeterminism goes through ports (CLAUDE.md 3.4)"
 type = "forbidden"
 source_modules = ["coder_frog.domain", "coder_frog.application", "coder_frog.ports"]
-forbidden_modules = ["subprocess", "random", "uuid", "secrets", "time", "socket", "urllib", "http"]
+# Files, environment and dynamic imports too (Workspace, ports for os.environ). Reading the
+# clock through `datetime` can't be expressed here; scripts/code_rules.py checks it.
+forbidden_modules = [
+    "subprocess", "random", "uuid", "secrets", "time", "socket", "urllib", "http",
+    "os", "pathlib", "shutil", "glob", "tempfile", "io", "importlib",
+]
 
 [[tool.importlinter.contracts]]
 name = "The core uses no third-party library except pydantic (CLAUDE.md 4.1)"
 type = "forbidden"
 source_modules = ["coder_frog.domain", "coder_frog.application", "coder_frog.ports"]
-forbidden_modules = ["typer", "transitions", "pyee", "yaml", "gherkin"]
+# Plus what those libraries install (typer brings click, rich and shellingham). The full
+# allowlist (pure standard library, pydantic, the package itself) is in scripts/code_rules.py.
+forbidden_modules = ["typer", "transitions", "pyee", "yaml", "gherkin", "click", "rich", "shellingham"]
 
 [[tool.importlinter.contracts]]
 name = "Adapters don't import other adapters (CLAUDE.md 4.5)"

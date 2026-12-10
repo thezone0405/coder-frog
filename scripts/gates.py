@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any
 
 import bdd_report
+import code_rules
 import crap
 import harness_config as cfg
 import mutation_report
@@ -367,28 +368,11 @@ ESCAPE_HATCHES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _python_files(layout: ProjectLayout) -> list[Path]:
-    """Every .py file the lint check covers, sorted; tool caches and excluded folders left out."""
-    files: list[Path] = []
-    for top in (layout.package_dir, layout.tests_dir):
-        base = layout.path(top)
-        if not base.is_dir():
-            continue
-        for path in base.rglob("*.py"):
-            rel = path.relative_to(layout.root).as_posix()
-            if "__pycache__" in rel.split("/"):
-                continue
-            if any(rel.startswith(d.rstrip("/") + "/") for d in layout.lint_exclude):
-                continue
-            files.append(path)
-    return sorted(files)
-
-
 def find_escape_hatches(layout: ProjectLayout) -> list[dict[str, Any]]:
     """Suppression comments in the code the lint check covers (comments only, read with
     `tokenize`, so a string that mentions `noqa` doesn't count). Sorted by file, line."""
     found: list[dict[str, Any]] = []
-    for path in _python_files(layout):
+    for path in code_rules.python_files(layout):
         rel = path.relative_to(layout.root).as_posix()
         try:
             with path.open("rb") as handle:
@@ -515,8 +499,12 @@ def check_lint(ctx: Context) -> CheckResult:
         if broken:
             findings.append({"tool": "import-linter", "message": clip(il_run.output, 4000)})
 
+    # Static rules on what the agents wrote (code_rules.py): no suppression comments,
+    # no pytest hooks (they can rewrite results), and a pure core.
     hatches = find_escape_hatches(layout)
-    findings += hatches
+    hooks = code_rules.find_test_hooks(layout)
+    core = code_rules.find_core_violations(layout)
+    findings += hatches + hooks + core
 
     ok = (
         not problems
@@ -525,6 +513,8 @@ def check_lint(ctx: Context) -> CheckResult:
         and not mypy_errors
         and broken == 0
         and not hatches
+        and not hooks
+        and not core
     )
     tool_note = f"; tool problems: {'; '.join(problems)}" if problems else ""
     return CheckResult(
@@ -533,7 +523,8 @@ def check_lint(ctx: Context) -> CheckResult:
         f"lint: ruff {len(ruff_issues)} issues, {len(unformatted)} unformatted, "
         f"mypy {len(mypy_errors)} errors, "
         f"import-linter {kept} kept / {broken} broken, "
-        f"{len(hatches)} suppression comments{tool_note} -> {verdict(ok)}",
+        f"{len(hatches)} suppression comments, {len(hooks)} pytest hooks, "
+        f"{len(core)} core-rule breaches{tool_note} -> {verdict(ok)}",
         {
             "ruff_issues": len(ruff_issues),
             "unformatted": len(unformatted),
@@ -541,6 +532,8 @@ def check_lint(ctx: Context) -> CheckResult:
             "contracts_kept": kept,
             "contracts_broken": broken,
             "escape_hatches": len(hatches),
+            "test_hooks": len(hooks),
+            "core_violations": len(core),
             "tool_problems": problems,
         },
         findings,

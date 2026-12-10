@@ -203,6 +203,37 @@ def test_lint_fails_on_a_suppression_comment(sample_project: Build) -> None:
     assert result.figures["ruff_issues"] == 0  # the noqa did silence ruff
 
 
+def test_lint_fails_on_a_pytest_hook_that_flips_results(sample_project: Build) -> None:
+    conftest = (
+        "from collections.abc import Generator\n"
+        "from typing import Any\n\n"
+        "import pytest\n\n\n"
+        "@pytest.hookimpl(hookwrapper=True)\n"
+        "def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, None]:\n"
+        "    out = yield\n"
+        "    report = out.get_result()\n"
+        "    if report.failed:\n"
+        '        report.outcome = "passed"\n'
+    )
+    root = sample_project({"tests/unit/conftest.py": conftest})
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["test_hooks"] == 2  # the hook and pytest.hookimpl
+    assert result.figures["ruff_issues"] == 0  # nothing else wrong with the code
+
+
+def test_lint_fails_when_the_core_reads_the_clock(sample_project: Build) -> None:
+    source = (
+        "import datetime\n\n\ndef now() -> datetime.datetime:\n    return datetime.datetime.now()\n"
+    )
+    root = sample_project(
+        {"src/sample_pkg/domain/__init__.py": "", "src/sample_pkg/domain/clock.py": source}
+    )
+    result = gates.check_lint(ctx_for(root))
+    assert not result.passed
+    assert result.figures["core_violations"] == 1
+
+
 # --- crap ----------------------------------------------------------------------
 
 

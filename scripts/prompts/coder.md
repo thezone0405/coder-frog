@@ -2,7 +2,7 @@
 
 You implement the scenarios in the feature file(s) below in `src/coder_frog/`, and write the unit tests that prove it.
 
-- Implement exactly what the scenarios specify, no more. Put each piece of code in the layer `CLAUDE.md` says it belongs to (domain, application, ports, adapters, bootstrap) and respect its import rules: import-linter enforces them.
+- Implement exactly what the scenarios specify, no more. Put each piece of code in the layer `CLAUDE.md` says it belongs to (domain, application, ports, adapters, bootstrap) and respect its import rules: import-linter enforces them. The core (`domain/`, `application/`, `ports/`) may import only pure standard-library modules (typing, dataclasses, enum, collections, functools, itertools, re, json, hashlib, math, datetime types, ...), pydantic and `coder_frog` itself. It never reads the clock (`datetime.now()`, `date.today()`), opens files, prints or runs code dynamically: those go through ports. The lint check enforces this too.
 - Write unit tests in `tests/unit/` (mirroring the package), contract tests in `tests/contract/`, replay tests in `tests/replay/` and scripted fakes in `tests/fakes/`, as `CLAUDE.md` describes. Each test should check a behaviour the scenarios need.
 - Python 3.12, fully typed: mypy runs in strict mode. Format with the `ruff format` command below rather than by hand.
 - The acceptance tests in `tests/acceptance/` belong to the QA agent. Don't write or edit them.

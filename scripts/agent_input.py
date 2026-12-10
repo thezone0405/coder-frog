@@ -41,7 +41,10 @@ FEATURE_ROLES = frozenset({"coder", "qa"})
 
 CHECK_MEANING = {
     "unit": "all unit tests pass (at least one test runs)",
-    "lint": "ruff check, ruff format --check, mypy --strict and import-linter report nothing",
+    "lint": (
+        "ruff check, ruff format --check, mypy --strict and import-linter report nothing, "
+        "and the code has no suppression comments, no pytest hooks and no core-rule breaches"
+    ),
     "crap": f"every function's CRAP score is at most {cfg.CRAP_MAX:g}",
     "coverage": f"{cfg.COVERAGE_MIN_PERCENT:g}% line and branch coverage of the package",
     "mutation": f"at most {cfg.MUTATION_SURVIVORS_MAX} surviving mutants, none unresolved",
