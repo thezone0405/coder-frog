@@ -123,7 +123,7 @@ Still open:
 - [x] M1: every pre-run and gate is checked like an agent's work (gates run agent-written tests): changed files reverted, read-only files restored, a failing `workspace` check added to the gate (QA's to fix in the QA gate); git internals or a pre-existing ignored file changed stops the run. Read-only files are compared with their state at run start.
 - [x] M5: the QA gate re-runs the acceptance tests with the product hidden (a stub `coder_frog` that fails to import, first on pytest's `pythonpath` and on `PYTHONPATH` for subprocesses); a scenario that still passes is one of QA's own problems (`passes with the product hidden`).
 - [ ] Commit without repository hooks (`core.hooksPath`): not done. Git internals are now checked after every agent and gate, so a planted hook stops the run before any commit. Revisit if hooks outside the run become a concern.
-- [ ] M6: a timed-out mutmut may keep running inside WSL: `timeout -k` around it, and `pkill` before each harness mutation run (verify with a real WSL run first).
+- [x] M6: checked with a real WSL run (2026-12-10), no fix needed: a mutmut run timed out mid-run (6 processes, workers included) left nothing behind, because killing `wsl.exe` ends every process it started. Only a process that detaches itself (`setsid`) survives, and mutmut doesn't. No `pkill`, which could kill a mutmut run started by hand elsewhere. Guarded by an opt-in test (`FROG_DEV_MUTATION_TESTS=1`).
 - [ ] Agent-written code runs unsandboxed (tests can read run records, write outside the repo, use the network). Needs a sandbox; moving run records outside the workspace is a partial step.
 
 ## F. Inputs and setup

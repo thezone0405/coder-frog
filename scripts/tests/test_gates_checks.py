@@ -3,12 +3,15 @@ against the throwaway sample project from conftest.py."""
 
 import json
 import os
+import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
 import gates
+import harness_config as cfg
 import proc
 import workspace
 from harness_config import ProjectLayout
@@ -689,3 +692,30 @@ def test_usage_errors_still_raise(sample_project: Build) -> None:
     ctx = ctx_for(sample_project(), mutation_scope="changed")  # no --base
     with pytest.raises(gates.UsageError):
         gates.run_check("mutation", ctx)
+
+
+@needs_mutmut
+@pytest.mark.skipif(not proc.IS_WINDOWS, reason="WSL is how mutmut runs on Windows only")
+def test_a_timed_out_wsl_command_leaves_nothing_running(tmp_path: Path) -> None:
+    # mutmut forks workers; killing wsl.exe on a timeout must end them too (checked
+    # for real with mutmut on 2026-12-10: none survive). Distinctive sleeps stand in.
+    script = "sleep 3201 & sleep 3202 & sleep 3200; wait"
+    argv = ["wsl.exe", "-d", cfg.WSL_DISTRO, "--exec", "bash", "-c", script]
+    run = proc.run(argv, cwd=tmp_path, timeout_s=8)
+    assert run.timed_out
+    time.sleep(3)
+    left = subprocess.run(
+        [
+            "wsl.exe",
+            "-d",
+            cfg.WSL_DISTRO,
+            "--exec",
+            "sh",
+            "-c",
+            "pgrep -f 'sleep 320[0-2]' || true",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert left.stdout.strip() == ""

@@ -49,7 +49,7 @@ Every layer is required. Prompts only describe the rules; they never enforce the
 
 ## 8.5 Mutation testing on Windows
 
-`mutmut` depends on `os.fork`, so on Windows the Hardener's pre-run and gate run it in **WSL2 (Ubuntu)** against the same checkout, with a separate Linux virtualenv provisioned from `poetry.lock`. `scripts/gates.py` calls `wsl.exe` itself with a pinned distro, `cwd` and environment; agents never get direct access to `wsl.exe`. On Linux and in CI, `mutmut` runs natively.
+`mutmut` depends on `os.fork`, so on Windows the Hardener's pre-run and gate run it in **WSL2 (Ubuntu)** against the same checkout, with a separate Linux virtualenv provisioned from `poetry.lock`. `scripts/gates.py` calls `wsl.exe` itself with a pinned distro, `cwd` and environment; agents never get direct access to `wsl.exe`. Killing `wsl.exe` on a timeout also ends mutmut's workers inside WSL (checked for real; an opt-in test guards it). On Linux and in CI, `mutmut` runs natively.
 
 ## 8.6 Models, limits and timeouts
 
